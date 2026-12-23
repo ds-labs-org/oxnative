@@ -264,7 +264,8 @@ that accepts it. Its bulk loader must create the `id2str` files with
 - While a bulk load is being committed, new snapshots and writes wait for it.
   The merge of the bulk files happens at that point, in one thread, whereas
   RocksDB only links the files it is given.
-- All commits go through one lock.
+- All commits go through one lock, and new snapshots and latest-state reads wait
+  while a commit is applied.
 - On-disk size, for 500,000 triples (28 MB of N-Triples): about 34 MB after a
   bulk load, against 28 MB with RocksDB. fjall's journal file is preallocated to
   64 MiB, so tools reporting apparent sizes (`ls -l`, `du --apparent-size`)
@@ -277,12 +278,17 @@ that accepts it. Its bulk loader must create the `id2str` files with
 
 ## Open fjall issues that affect this backend
 
-Checked on 2026-11-05 against fjall 3.1.13 / lsm-tree 3.1.10.
+Checked on 2026-12-24 against fjall 3.1.13 / lsm-tree 3.1.10.
 
-- [fjall#333](https://github.com/fjall-rs/fjall/issues/333): a snapshot opened
-  while a batch is being committed can see part of it, if a flush, compaction
-  or ingestion finishes at that moment. This breaks the atomicity of
-  `Transaction::commit` for concurrent readers.
+- [fjall#333](https://github.com/fjall-rs/fjall/issues/333),
+  [fjall#372](https://github.com/fjall-rs/fjall/issues/372) and
+  [fjall#373](https://github.com/fjall-rs/fjall/issues/373): snapshots opened,
+  and latest-state reads done, while a batch is being committed can see part of
+  it. Worked around here: `Transaction::commit` makes new snapshots and
+  latest-state reads wait while fjall applies the batch.
+- [fjall#364](https://github.com/fjall-rs/fjall/issues/364): the journal
+  checksum does not cover a batch's sequence number, so a damaged one is
+  replayed in the wrong order without an error.
 - [fjall#288](https://github.com/fjall-rs/fjall/issues/288), fix proposed in
   [fjall#325](https://github.com/fjall-rs/fjall/pull/325): a keyspace whose
   memtables are empty and whose tables were dropped (for example all its keys
