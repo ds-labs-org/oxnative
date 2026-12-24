@@ -56,7 +56,7 @@ const VAULT_CFS_KEY: &[u8] = b"vault_cfs";
 
 /// Without the `vault` feature no database can be opened as vaulted.
 #[cfg(not(feature = "vault"))]
-enum VaultOptions {}
+type VaultOptions = std::convert::Infallible;
 
 /// Definition of a column family, given when opening the database.
 ///
