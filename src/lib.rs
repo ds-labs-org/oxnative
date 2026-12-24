@@ -22,7 +22,7 @@ use std::io::{self, Write as _};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// File identifying an oxnative database directory.
@@ -56,7 +56,7 @@ const VAULT_CFS_KEY: &[u8] = b"vault_cfs";
 
 /// Without the `vault` feature no database can be opened as vaulted.
 #[cfg(not(feature = "vault"))]
-enum VaultOptions {}
+type VaultOptions = std::convert::Infallible;
 
 /// Definition of a column family, given when opening the database.
 ///
@@ -100,8 +100,8 @@ struct DbInner {
     /// committed state.
     commit_lock: Mutex<()>,
     /// Taken for reading to create snapshots and read the latest state, and for
-    /// writing by bulk loads, so that a reader sees all or none of the column
-    /// families of a bulk load.
+    /// writing by commits and bulk loads, so that a reader sees all or none of
+    /// them.
     visibility: RwLock<()>,
     /// Private copy opened by read-only handles; dropped after `db`.
     #[cfg_attr(not(test), expect(dead_code, reason = "only kept for its Drop"))]
@@ -404,11 +404,7 @@ impl Db {
         let _commit = self.inner.lock_commit()?;
         self.inner.write_bulk_load_record(by_cf.values())?;
         {
-            let _visibility = self
-                .inner
-                .visibility
-                .write()
-                .map_err(|_| KvError::poisoned())?;
+            let _visibility = self.inner.block_visibility()?;
             for (cf, paths) in by_cf.values() {
                 sst::ingest(&cf.keyspace, paths, cf.sealed_name())?;
             }
@@ -522,6 +518,12 @@ impl DbInner {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Makes new snapshots and latest-state reads wait until the guard is
+    /// dropped. Snapshots already taken are not affected.
+    fn block_visibility(&self) -> Result<RwLockWriteGuard<'_, ()>, KvError> {
+        self.visibility.write().map_err(|_| KvError::poisoned())
+    }
+
     fn snapshot(&self) -> fjall::Snapshot {
         let _visibility = self.read_visibility();
         self.db.snapshot()
@@ -564,6 +566,10 @@ impl DbInner {
                 }
             }
         }
+        // fjall applies a batch key by key: without this lock, latest-state reads
+        // see the keys already applied (fjall#372), and so do new snapshots if a
+        // flush or a compaction finishes meanwhile (fjall#333, fjall#373)
+        let _visibility = self.block_visibility()?;
         Ok(batch.commit()?)
     }
 

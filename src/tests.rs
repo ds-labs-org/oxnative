@@ -462,3 +462,91 @@ fn plain_open_refuses_the_second_format_marker() -> TestResult {
     }
     Ok(())
 }
+
+/// Runs `check` repeatedly while one thread commits numbered rounds, each
+/// writing the round number to every key of both column families, and another
+/// compacts, which makes fjall move its visible sequence number.
+fn check_during_commits(check: impl Fn(&Db, &[ColumnFamily; 2]) -> TestResult) -> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new()?;
+    let db = open(dir.path())?;
+    let cfs = [db.column_family("a")?, db.column_family("b")?];
+    let commit_round = |round: u64| -> Result<(), KvError> {
+        let mut transaction = db.start_transaction()?;
+        for cf in &cfs {
+            for key in 0..ROUND_KEYS {
+                transaction.insert(cf, &key.to_be_bytes(), &round.to_be_bytes());
+            }
+        }
+        transaction.commit()
+    };
+    commit_round(0)?;
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut round = 0;
+            while !stop.load(Ordering::Relaxed) {
+                round += 1;
+                commit_round(round)?;
+            }
+            Ok::<_, KvError>(round)
+        });
+        let compactor = scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                db.compact(&cfs[0])?;
+            }
+            Ok::<_, KvError>(())
+        });
+        let start = Instant::now();
+        let mut result = Ok(());
+        while result.is_ok() && start.elapsed() < Duration::from_secs(3) {
+            result = check(&db, &cfs);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let rounds = writer.join().map_err(|_| "the writer panicked")??;
+        compactor.join().map_err(|_| "the compactor panicked")??;
+        assert!(rounds > 0, "nothing was committed during the checks");
+        result
+    })
+}
+
+const ROUND_KEYS: u32 = 200;
+
+fn round_of(value: Option<PinnableSlice>) -> Result<u64, Box<dyn Error>> {
+    let value = value.ok_or("missing key")?;
+    Ok(u64::from_be_bytes((*value).try_into()?))
+}
+
+// fjall#333 and fjall#373
+#[test]
+fn snapshot_never_sees_part_of_a_commit() -> TestResult {
+    check_during_commits(|db, [a, b]| {
+        let last = (ROUND_KEYS - 1).to_be_bytes();
+        let snapshot = db.snapshot();
+        let first_written = round_of(snapshot.get(a, &0_u32.to_be_bytes())?)?;
+        let last_written = round_of(snapshot.get(b, &last)?)?;
+        if first_written == last_written {
+            Ok(())
+        } else {
+            Err(format!("snapshot sees rounds {first_written} and {last_written}").into())
+        }
+    })
+}
+
+// fjall#372
+#[test]
+fn latest_reads_never_see_part_of_a_commit() -> TestResult {
+    check_during_commits(|db, [a, b]| {
+        let last = (ROUND_KEYS - 1).to_be_bytes();
+        // Read in write order: once a round is visible, all of it is
+        let first_written = round_of(db.get(a, &0_u32.to_be_bytes())?)?;
+        let last_written = round_of(db.get(b, &last)?)?;
+        if first_written <= last_written {
+            Ok(())
+        } else {
+            Err(format!("round {first_written} is visible, then only {last_written}").into())
+        }
+    })
+}
