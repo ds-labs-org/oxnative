@@ -52,7 +52,7 @@ On-disk layout of a database directory:
 |------------|-------------------------------------------------------------|
 | `OXNATIVE` | Format marker, checked on every open.                       |
 | `fjall/`   | The fjall database: one keyspace per column family, plus `_oxnative_meta`. |
-| `bulk/`    | Bulk-load files, until the loader deletes them.             |
+| `bulk/`    | Bulk-load files, until the loader deletes them, and the database's links to the files of a load in progress. |
 
 How each part of the contract maps onto fjall:
 
@@ -74,14 +74,21 @@ How each part of the contract maps onto fjall:
 - **Bulk loads**: `SstFileWriter` writes a private sorted file format.
   `insert_stt_files` merges the files of each column family (the last file wins
   for duplicate keys) into a fjall ingestion, which gets a newer sequence number
-  than existing data, so it overrides earlier values and removals. fjall
-  ingests one keyspace at a time, so two mechanisms restore RocksDB's atomic
-  multi-column-family ingestion:
-  - readers never see a partial load: new snapshots and latest-state reads wait
-    while the column families are ingested;
-  - a crash never leaves a partial load: the list of files is written durably to
-    `_oxnative_meta` before ingesting and removed after. The next read-write open
-    re-ingests the listed files (idempotent) and deletes them.
+  than existing data, so it overrides earlier values and removals. A merge opens
+  at most 64 files: larger sets are first merged by groups into intermediate
+  files. fjall ingests one keyspace at a time, so a load is made atomic here:
+  - every column family is written first, without being visible. A failure there
+    (too many open files, a full disk while writing tables, a bad file) adds
+    nothing;
+  - the column families are then published one after the other, while new
+    snapshots and latest-state reads wait;
+  - `bulk/` gets the database's own links to the files, and their list is written
+    durably to `_oxnative_meta` until the load is published. The next open
+    completes a load interrupted by a crash or by a failure while publishing,
+    even if the caller has deleted its files or the directory was moved;
+  - after such a failure, the handle refuses writes and backups until the
+    database is reopened, and its readers may see only some of the column
+    families.
 - **Read-only handles**: fjall locks its directory and has no read-only mode,
   and Oxigraph opens read-only handles while a read-write handle is open on the
   same directory. `open_read_only` therefore opens a private copy next to the
@@ -261,9 +268,9 @@ that accepts it. Its bulk loader must create the `id2str` files with
   `.<name>.oxnative-ro-*` directory next to the database.
 - `backup` rewrites every key, so it takes time and space proportional to the
   database, where RocksDB hard-links its table files.
-- While a bulk load is being committed, new snapshots and writes wait for it.
-  The merge of the bulk files happens at that point, in one thread, whereas
-  RocksDB only links the files it is given.
+- While a bulk load is being committed, writes wait for it, and new snapshots
+  wait while it is published. The merge of the bulk files happens at commit, in
+  one thread, whereas RocksDB only links the files it is given.
 - All commits go through one lock, and new snapshots and latest-state reads wait
   while a commit is applied.
 - On-disk size, for 500,000 triples (28 MB of N-Triples): about 34 MB after a
@@ -361,7 +368,8 @@ Everything passes; `test_backward_compatibility` is ignored under `oxnative`
 because its fixture is in RocksDB's on-disk format. This crate's own tests
 (`cargo test` here) cover the engine-level edge cases: merged iteration with
 pending removals, `remove_range` ordering, overlapping bulk files, recovery of
-an interrupted bulk load, read-only isolation and refusing foreign directories.
+an interrupted bulk load, failures while loading, merging more files than are
+opened at once, read-only isolation and refusing foreign directories.
 
 ## License
 
