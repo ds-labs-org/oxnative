@@ -194,6 +194,10 @@ fn readable_transaction_reads_its_own_writes_in_plaintext() -> TestResult {
         );
         assert!(!reader.contains_key(&secret, b"k2")?);
         assert_eq!(entries(reader.iter(&secret))?, bytes(&["k1", "k3"]));
+        let mut iter = reader.iter(&secret);
+        assert_eq!(iter.value()?.as_deref(), Some(&b"overwritten"[..]));
+        iter.next();
+        assert_eq!(iter.value()?.as_deref(), Some(&b"pending value"[..]));
         let other = db.column_family(OTHER_SECRET)?;
         assert_eq!(
             reader.get(&other, b"k1")?.as_deref(),
@@ -271,6 +275,14 @@ fn iteration_and_prefix_scans_keep_order_on_vault_cfs() -> TestResult {
         entries(snapshot.scan_prefix(&secret, b"b"))?,
         bytes(&["b1", "b2"])
     );
+    let transaction = db.start_readable_transaction()?;
+    for mut iter in [snapshot.iter(&secret), transaction.reader().iter(&secret)] {
+        while let Some(key) = iter.key() {
+            assert_eq!(iter.value()?.as_deref(), Some(key), "opened values");
+            iter.next();
+        }
+        iter.status()?;
+    }
     assert_eq!(snapshot.len(&secret)?, 5);
     assert!(!snapshot.is_empty(&secret)?);
     assert!(entries(snapshot.scan_prefix(&secret, b"z"))?.is_empty());
@@ -459,6 +471,14 @@ fn assert_every_read_fails(path: &Path, cf: &'static str, key: &[u8]) -> TestRes
         is_corruption(&transaction.reader().get(&column_family, key)),
         "transaction reads must fail with corruption"
     );
+    for reader in [db.snapshot(), transaction.reader()] {
+        let iter = reader.scan_prefix(&column_family, key);
+        assert_eq!(iter.key(), Some(key), "keys can still be listed");
+        assert!(
+            is_corruption(&iter.value()),
+            "Iter::value must fail with corruption"
+        );
+    }
     Ok(())
 }
 
@@ -602,6 +622,12 @@ fn a_tampered_value_does_not_poison_other_keys_or_plain_cfs() -> TestResult {
     let secret = db.column_family(SECRET)?;
     let plain = db.column_family(PLAIN)?;
     assert!(is_corruption(&db.get(&secret, b"k1")));
+    let snapshot = db.snapshot();
+    let mut iter = snapshot.iter(&secret);
+    assert!(is_corruption(&iter.value()));
+    iter.next();
+    assert_eq!(iter.value()?.as_deref(), Some(&b"second value"[..]));
+    iter.status()?;
     assert_eq!(
         get_vec(&db, &secret, b"k2")?.as_deref(),
         Some(&b"second value"[..])

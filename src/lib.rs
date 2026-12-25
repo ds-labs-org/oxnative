@@ -1328,6 +1328,7 @@ impl<'a> Reader<'a> {
         match &self.kind {
             ReaderKind::Snapshot { snapshot, db } => Iter {
                 cursor: Box::new(Cursor::new(
+                    column_family.clone(),
                     snapshot.prefix(&column_family.keyspace, prefix),
                     None,
                 )),
@@ -1337,6 +1338,7 @@ impl<'a> Reader<'a> {
                 let pending: &'a Overlay = overlay;
                 Iter {
                     cursor: Box::new(Cursor::new(
+                        column_family.clone(),
                         snapshot.prefix(&column_family.keyspace, prefix),
                         pending.scan_prefix(column_family.index, prefix),
                     )),
@@ -1477,7 +1479,7 @@ impl From<PinnableSlice> for Vec<u8> {
     }
 }
 
-/// Cursor over keys in increasing byte order.
+/// Cursor over keys, and their values, in increasing byte order.
 ///
 /// Starts positioned on the first key (if any). Not a Rust [`Iterator`]
 /// because `key` borrows from the cursor.
@@ -1507,6 +1509,15 @@ impl Iter<'_> {
     /// The current key, or `None` once the cursor is exhausted.
     pub fn key(&self) -> Option<&[u8]> {
         self.cursor.key()
+    }
+
+    /// The value of the current key, or `None` once the cursor is exhausted.
+    ///
+    /// The cursor has already read it, so this is much faster than
+    /// [`Reader::get`] with each key. In a vault column family, each call
+    /// decrypts it, and fails if it was altered; the cursor can still move on.
+    pub fn value(&self) -> Result<Option<PinnableSlice>, KvError> {
+        self.cursor.value()
     }
 }
 

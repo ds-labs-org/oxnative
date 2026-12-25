@@ -2,6 +2,7 @@
 //! snapshot.
 
 use crate::error::{KvError, from_fjall_ref};
+use crate::{ColumnFamily, PinnableSlice};
 use fjall::Slice;
 use std::collections::btree_map;
 use std::collections::{BTreeMap, BTreeSet};
@@ -111,26 +112,33 @@ pub fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-enum CurrentKey<'a> {
-    Base(Slice),
-    Pending(&'a [u8]),
+/// A key and its value.
+enum Entry<'a> {
+    /// The value as stored: sealed in a vault column family.
+    Base(Slice, Slice),
+    /// The value as given by the caller, never sealed.
+    Pending(&'a [u8], &'a [u8]),
 }
 
-/// Cursor over the keys of a snapshot, possibly merged with pending writes.
+/// Cursor over the entries of a snapshot, possibly merged with pending writes.
 pub struct Cursor<'a> {
+    /// The one iterated over, which opens its values.
+    column_family: ColumnFamily,
     base: fjall::Iter,
-    base_next: Option<Slice>,
+    base_next: Option<(Slice, Slice)>,
     pending: Option<Peekable<btree_map::Range<'a, Vec<u8>, Option<Vec<u8>>>>>,
-    current: Option<CurrentKey<'a>>,
+    current: Option<Entry<'a>>,
     error: Option<fjall::Error>,
 }
 
 impl<'a> Cursor<'a> {
     pub fn new(
+        column_family: ColumnFamily,
         base: fjall::Iter,
         pending: Option<btree_map::Range<'a, Vec<u8>, Option<Vec<u8>>>>,
     ) -> Self {
         let mut cursor = Self {
+            column_family,
             base,
             base_next: None,
             pending: pending.map(Iterator::peekable),
@@ -143,8 +151,8 @@ impl<'a> Cursor<'a> {
     }
 
     fn pull_base(&mut self) {
-        self.base_next = match self.base.next().map(fjall::Guard::key) {
-            Some(Ok(key)) => Some(key),
+        self.base_next = match self.base.next().map(fjall::Guard::into_inner) {
+            Some(Ok(entry)) => Some(entry),
             Some(Err(e)) => {
                 self.error = Some(e);
                 None
@@ -165,29 +173,31 @@ impl<'a> Cursor<'a> {
                     self.current = None;
                     return;
                 }
-                (Some(base), None) => {
+                (Some((key, value)), None) => {
                     self.pull_base();
-                    self.current = Some(CurrentKey::Base(base));
+                    self.current = Some(Entry::Base(key, value));
                     return;
                 }
                 (base, Some((pending_key, pending_value))) => {
-                    if let Some(base) = base {
-                        match (*base).cmp(pending_key.as_slice()) {
+                    if let Some((key, value)) = base {
+                        match (*key).cmp(pending_key.as_slice()) {
                             std::cmp::Ordering::Less => {
                                 self.pull_base();
-                                self.current = Some(CurrentKey::Base(base));
+                                self.current = Some(Entry::Base(key, value));
                                 return;
                             }
                             // The pending write replaces the committed key
                             std::cmp::Ordering::Equal => self.pull_base(),
-                            std::cmp::Ordering::Greater => self.base_next = Some(base),
+                            std::cmp::Ordering::Greater => {
+                                self.base_next = Some((key, value));
+                            }
                         }
                     }
                     if let Some(pending) = &mut self.pending {
                         pending.next();
                     }
-                    if pending_value.is_some() {
-                        self.current = Some(CurrentKey::Pending(pending_key));
+                    if let Some(value) = pending_value {
+                        self.current = Some(Entry::Pending(pending_key, value));
                         return;
                     }
                     // A pending removal: skip the key
@@ -198,9 +208,17 @@ impl<'a> Cursor<'a> {
 
     pub fn key(&self) -> Option<&[u8]> {
         match self.current.as_ref()? {
-            CurrentKey::Base(key) => Some(key),
-            CurrentKey::Pending(key) => Some(key),
+            Entry::Base(key, _) => Some(key),
+            Entry::Pending(key, _) => Some(key),
         }
+    }
+
+    pub fn value(&self) -> Result<Option<PinnableSlice>, KvError> {
+        Ok(match &self.current {
+            Some(Entry::Base(key, value)) => Some(self.column_family.unseal(key, value.clone())?),
+            Some(Entry::Pending(_, value)) => Some(PinnableSlice(Slice::from(*value))),
+            None => None,
+        })
     }
 
     pub fn status(&self) -> Result<(), KvError> {

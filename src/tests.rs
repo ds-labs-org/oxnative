@@ -32,6 +32,30 @@ fn keys(mut iter: Iter<'_>) -> Result<Vec<Vec<u8>>, KvError> {
     Ok(keys)
 }
 
+type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Everything left in `iter`, checking that asking twice for a value, or for
+/// one past the end, is fine.
+fn pairs(mut iter: Iter<'_>) -> Result<Pairs, KvError> {
+    let mut pairs = Vec::new();
+    while let Some(key) = iter.key() {
+        let value = iter.value()?.map(Vec::from);
+        assert_eq!(iter.value()?.map(Vec::from), value);
+        pairs.push((key.to_vec(), value.unwrap_or_else(|| b"no value".to_vec())));
+        iter.next();
+    }
+    iter.status()?;
+    assert!(iter.value()?.is_none());
+    Ok(pairs)
+}
+
+fn expected(pairs: &[(&str, &str)]) -> Pairs {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+        .collect()
+}
+
 fn bytes(keys: &[&str]) -> Vec<Vec<u8>> {
     keys.iter().map(|k| k.as_bytes().to_vec()).collect()
 }
@@ -80,6 +104,29 @@ fn snapshot_isolation_and_reopen() -> TestResult {
 }
 
 #[test]
+fn iteration_gives_the_values_of_its_snapshot() -> TestResult {
+    let dir = TempDir::new()?;
+    let db = open(dir.path())?;
+    let cf = db.column_family("a")?;
+    assert!(db.snapshot().iter(&cf).value()?.is_none());
+    // In a table, then partly replaced in memory
+    let file = write_file(&db, &[("a", "1"), ("b", "2"), ("c", "3")])?;
+    db.insert_stt_files(&[(cf.clone(), file)])?;
+    db.insert(&cf, b"b", b"new")?;
+    let snapshot = db.snapshot();
+    db.insert(&cf, b"a", b"later")?;
+    assert_eq!(
+        pairs(snapshot.iter(&cf))?,
+        expected(&[("a", "1"), ("b", "new"), ("c", "3")])
+    );
+    assert_eq!(
+        pairs(db.snapshot().iter(&cf))?,
+        expected(&[("a", "later"), ("b", "new"), ("c", "3")])
+    );
+    Ok(())
+}
+
+#[test]
 fn readable_transaction_merges_pending_writes() -> TestResult {
     let dir = TempDir::new()?;
     let db = open(dir.path())?;
@@ -101,6 +148,21 @@ fn readable_transaction_merges_pending_writes() -> TestResult {
         assert_eq!(
             keys(reader.scan_prefix(&cf, b"p"))?,
             bytes(&["pa", "pb", "pc"])
+        );
+        assert_eq!(
+            pairs(reader.iter(&cf))?,
+            expected(&[
+                ("a", "v"),
+                ("b", "new"),
+                ("e", "overwritten"),
+                ("pa", "v"),
+                ("pb", ""),
+                ("pc", "v"),
+            ])
+        );
+        assert_eq!(
+            pairs(reader.scan_prefix(&cf, b"p"))?,
+            expected(&[("pa", "v"), ("pb", ""), ("pc", "v")])
         );
         assert_eq!(reader.get(&cf, b"e")?.as_deref(), Some(&b"overwritten"[..]));
         assert!(reader.get(&cf, b"c")?.is_none());
