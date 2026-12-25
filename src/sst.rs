@@ -198,18 +198,106 @@ pub fn verify(paths: &[PathBuf], sealed: Option<(&str, &OpenFn<'_>)>) -> Result<
     Ok(())
 }
 
-/// Ingests the union of the given files into `keyspace`.
+/// How many files a merge reads at the same time. A bulk load has one file per
+/// column family and batch, more than the process may be allowed to open.
+pub const MAX_OPEN_FILES: usize = 64;
+
+/// Data written to a keyspace but not visible yet: calling it publishes it.
+/// Dropping it discards it. (fjall does not export its `Ingestion` type, hence
+/// the closure.)
+pub type Publish<'a> = Box<dyn FnOnce() -> Result<(), KvError> + 'a>;
+
+/// Writes the union of the given files into a new ingestion of `keyspace`,
+/// which makes nothing visible until the returned closure is called.
 ///
 /// Files are individually sorted but may overlap: they are merged and, for keys
 /// present in several files, the value of the last file wins. Ingested data
 /// gets a newer sequence number than everything already in the keyspace, so it
 /// overrides existing values and removals.
 ///
-/// The files must be plain, or sealed for `sealed_for`.
+/// The files must be plain, or sealed for `sealed_for`. At most
+/// [`MAX_OPEN_FILES`] are open at once: larger sets are first merged by groups
+/// into intermediate files in `scratch`.
+pub fn prepare<'a>(
+    keyspace: &'a fjall::Keyspace,
+    paths: &[PathBuf],
+    sealed_for: Option<&str>,
+    scratch: &Path,
+) -> Result<Publish<'a>, KvError> {
+    let mut temporary = Temporary(Vec::new());
+    let mut paths = paths.to_vec();
+    while paths.len() > MAX_OPEN_FILES {
+        // Groups are contiguous and stay in order, so the last file still wins
+        let mut merged = Vec::with_capacity(paths.len().div_ceil(MAX_OPEN_FILES));
+        for group in paths.chunks(MAX_OPEN_FILES) {
+            if let [single] = group {
+                merged.push(single.clone());
+                continue;
+            }
+            let path = scratch.join(format!("merge-{}.sst", crate::unique_suffix()));
+            temporary.0.push(path.clone());
+            merge_to_file(group, sealed_for, &path)?;
+            merged.push(path);
+        }
+        paths = merged;
+    }
+
+    let mut ingestion = keyspace.start_ingestion()?;
+    merge(&paths, sealed_for, |key, value| {
+        Ok(ingestion.write(key, value)?)
+    })?;
+    Ok(Box::new(move || Ok(ingestion.finish()?)))
+}
+
+#[cfg(test)]
 pub fn ingest(
     keyspace: &fjall::Keyspace,
     paths: &[PathBuf],
     sealed_for: Option<&str>,
+) -> Result<(), KvError> {
+    let scratch = paths
+        .first()
+        .and_then(|p| p.parent())
+        .unwrap_or_else(|| Path::new("."));
+    prepare(keyspace, paths, sealed_for, scratch)?()
+}
+
+/// Intermediate files of a merge, removed when it ends.
+struct Temporary(Vec<PathBuf>);
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            #[expect(unused_must_use, reason = "a leftover file only wastes space")]
+            std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Merges files into one of the same kind. Sealed values are copied as they
+/// are: they are bound to their column family and key, not to their file.
+fn merge_to_file(paths: &[PathBuf], sealed_for: Option<&str>, to: &Path) -> Result<(), KvError> {
+    let mut file = BufWriter::new(File::create_new(to)?);
+    match sealed_for {
+        None => file.write_all(MAGIC)?,
+        Some(column_family) => {
+            file.write_all(SEALED_MAGIC)?;
+            write_chunk(&mut file, column_family.as_bytes())?;
+        }
+    }
+    merge(paths, sealed_for, |key, value| {
+        write_chunk(&mut file, &key)?;
+        Ok(write_chunk(&mut file, &value)?)
+    })?;
+    file.flush()?;
+    Ok(())
+}
+
+/// Calls `emit` with the union of the files, in strictly increasing key order.
+fn merge(
+    paths: &[PathBuf],
+    sealed_for: Option<&str>,
+    mut emit: impl FnMut(Vec<u8>, Vec<u8>) -> Result<(), KvError>,
 ) -> Result<(), KvError> {
     let mut readers = paths
         .iter()
@@ -228,7 +316,6 @@ pub fn ingest(
         }));
     }
 
-    let mut ingestion = keyspace.start_ingestion()?;
     let mut last_key: Option<Vec<u8>> = None;
     while let Some(Reverse((key, Reverse(i)))) = heap.pop() {
         let (Some(reader), Some(slot)) = (readers.get_mut(i), values.get_mut(i)) else {
@@ -242,14 +329,13 @@ pub fn ingest(
             ));
         };
         if last_key.as_deref() != Some(key.as_slice()) {
-            ingestion.write(key.as_slice(), value)?;
-            last_key = Some(key);
+            last_key = Some(key.clone());
+            emit(key, value)?;
         }
         if let Some((next_key, next_value)) = reader.next()? {
             heap.push(Reverse((next_key, Reverse(i))));
             *slot = Some(next_value);
         }
     }
-    ingestion.finish()?;
     Ok(())
 }

@@ -21,7 +21,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Write as _};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -47,6 +47,11 @@ const META_KEYSPACE: &str = "_oxnative_meta";
 const DEFAULT_COLUMN_FAMILY: &str = "default";
 /// Key of the in-progress bulk load record in [`META_KEYSPACE`].
 const BULK_LOAD_KEY: &[u8] = b"bulk_load";
+/// First line of a bulk load record once publishing may have started: from then
+/// on the load cannot be abandoned.
+const BULK_LOAD_APPLYING: &str = "applying";
+/// Prefix of the database's own links to the files of a load being applied.
+const PENDING_PREFIX: &str = "pending-";
 /// Key of the vault key check in [`META_KEYSPACE`]. Only vaulted databases
 /// have it.
 const VAULT_CHECK_KEY: &[u8] = b"vault_check";
@@ -90,6 +95,17 @@ pub struct Db {
     inner: Arc<DbInner>,
 }
 
+/// The files of a bulk load, by column family index.
+type BulkLoad<'a> = BTreeMap<usize, (&'a ColumnFamily, Vec<PathBuf>)>;
+
+/// The steps of a bulk load that tests can make fail.
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
+enum BulkLoadStep {
+    Prepare,
+    Publish,
+}
+
 struct DbInner {
     db: fjall::Database,
     meta: fjall::Keyspace,
@@ -103,6 +119,12 @@ struct DbInner {
     /// writing by commits and bulk loads, so that a reader sees all or none of
     /// them.
     visibility: RwLock<()>,
+    /// Set when a bulk load was published only in part: writes are refused
+    /// until the database is reopened, which completes it.
+    interrupted: AtomicBool,
+    /// Makes the preparation or the publication of one column family fail.
+    #[cfg(test)]
+    fail_bulk_load: Mutex<Option<(BulkLoadStep, usize)>>,
     /// Private copy opened by read-only handles; dropped after `db`.
     #[cfg_attr(not(test), expect(dead_code, reason = "only kept for its Drop"))]
     copy: Option<PrivateCopy>,
@@ -144,7 +166,8 @@ impl Db {
         let db = builder.open()?;
         verify_vault_state(&db, vault, created, true)?;
         let inner = DbInner::new(db, column_families, vault, path, true, None)?;
-        inner.recover_bulk_load()?;
+        inner.recover_bulk_load(&path.join(BULK_DIR))?;
+        inner.remove_orphan_pending_files();
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -216,9 +239,13 @@ impl Db {
             )));
         }
         let copy = PrivateCopy::create(&source, path)?;
+        let scratch = copy.path().to_path_buf();
         let db = fjall::Database::builder(copy.path()).open()?;
         verify_vault_state(&db, vault, false, false)?;
         let inner = DbInner::new(db, column_families, vault, path, false, Some(copy))?;
+        // A load interrupted by a crash is completed in the private copy, so
+        // that it is never seen in part
+        inner.recover_bulk_load(&scratch)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -379,17 +406,20 @@ impl Db {
 
     /// Atomically adds files produced by [`SstFileWriter::finish`] to the
     /// given column families. An empty list is a no-op. The files are left in
-    /// place; the caller deletes them.
+    /// place; the caller deletes them, whatever the result.
     ///
-    /// Readers see either none or all of the files. If the process stops in
-    /// the middle, the load is completed when the database is next opened in
-    /// read-write mode.
+    /// Readers see either none or all of the files, and on error nothing is
+    /// added. The only exception is a failure while publishing the already
+    /// written data (e.g. a full disk): readers of this handle may then see
+    /// some column families and not others, further writes and backups are
+    /// refused, and the next read-write open completes the load. A load interrupted by a crash
+    /// is completed by the next open as well.
     pub fn insert_stt_files(&self, ssts_for_cf: &[(ColumnFamily, PathBuf)]) -> Result<(), KvError> {
         self.inner.check_writable("Bulk-load file ingestion")?;
         if ssts_for_cf.is_empty() {
             return Ok(());
         }
-        let mut by_cf = BTreeMap::<usize, (&ColumnFamily, Vec<PathBuf>)>::new();
+        let mut by_cf = BulkLoad::new();
         for (cf, path) in ssts_for_cf {
             by_cf
                 .entry(cf.index)
@@ -402,14 +432,24 @@ impl Db {
             cf.verify_bulk_files(paths)?;
         }
         let _commit = self.inner.lock_commit()?;
-        self.inner.write_bulk_load_record(by_cf.values())?;
-        {
-            let _visibility = self.inner.block_visibility()?;
-            for (cf, paths) in by_cf.values() {
-                sst::ingest(&cf.keyspace, paths, cf.sealed_name())?;
+        let scratch = self.inner.root.join(BULK_DIR);
+        // The database's own links: a load that has to be completed later does
+        // not depend on the caller's files, nor on where the database is
+        let staged = DbInner::stage(&by_cf, &scratch)?;
+        self.inner.write_bulk_load_record(staged.values())?;
+        let ingestions = match self.inner.prepare_bulk_load(&staged, &scratch) {
+            Ok(ingestions) => ingestions,
+            Err(error) => {
+                // Nothing was published: the load is over
+                self.inner.clear_bulk_load_record()?;
+                remove_staged_files(&staged);
+                return Err(error);
             }
-        }
-        self.inner.clear_bulk_load_record()
+        };
+        self.inner.publish_bulk_load(ingestions)?;
+        self.inner.clear_bulk_load_record()?;
+        remove_staged_files(&staged);
+        Ok(())
     }
 
     /// Writes a consistent copy of the database into `target_directory`, which
@@ -422,6 +462,8 @@ impl Db {
     /// The copy is logical (every key is rewritten), so it takes time and space
     /// proportional to the database size.
     pub fn backup(&self, target_directory: &Path) -> Result<(), KvError> {
+        // A backup would keep a load published in part, without what completes it
+        self.inner.check_not_interrupted()?;
         #[expect(clippy::create_dir, reason = "the target must not exist yet")]
         fs::create_dir(target_directory)?;
         let result = self.inner.backup_into(target_directory);
@@ -484,6 +526,9 @@ impl DbInner {
             writable,
             commit_lock: Mutex::new(()),
             visibility: RwLock::new(()),
+            interrupted: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_bulk_load: Mutex::new(None),
             copy,
         })
     }
@@ -508,7 +553,18 @@ impl DbInner {
     }
 
     fn lock_commit(&self) -> Result<MutexGuard<'_, ()>, KvError> {
-        self.commit_lock.lock().map_err(|_| KvError::poisoned())
+        let guard = self.commit_lock.lock().map_err(|_| KvError::poisoned())?;
+        self.check_not_interrupted()?;
+        Ok(guard)
+    }
+
+    fn check_not_interrupted(&self) -> Result<(), KvError> {
+        if self.interrupted.load(Ordering::Acquire) {
+            return Err(KvError::other(
+                "a bulk load was interrupted: reopen the database to complete it",
+            ));
+        }
+        Ok(())
     }
 
     fn read_visibility(&self) -> RwLockReadGuard<'_, ()> {
@@ -573,12 +629,37 @@ impl DbInner {
         Ok(batch.commit()?)
     }
 
+    /// Links (or copies, across file systems) the files of a load into
+    /// `bulk_dir`.
+    fn stage<'a>(load: &BulkLoad<'a>, bulk_dir: &Path) -> Result<BulkLoad<'a>, KvError> {
+        let mut staged = BulkLoad::new();
+        for (&index, (cf, paths)) in load {
+            let entry = staged.entry(index).or_insert_with(|| (*cf, Vec::new()));
+            for path in paths {
+                let link = bulk_dir.join(format!("{PENDING_PREFIX}{}.sst", unique_suffix()));
+                let linked = fs::hard_link(path, &link).or_else(|_| {
+                    fs::copy(path, &link)?;
+                    fs::File::open(&link)?.sync_all()
+                });
+                entry.1.push(link);
+                if let Err(e) = linked {
+                    remove_staged_files(&staged);
+                    return Err(e.into());
+                }
+            }
+        }
+        // The links must be durable before the record that names them
+        sync_directory(bulk_dir)?;
+        Ok(staged)
+    }
+
     /// Records the files of a bulk load durably before ingesting them, so that
     /// an interrupted load can be completed on the next open.
     fn write_bulk_load_record<'a>(
         &self,
         files: impl Iterator<Item = &'a (&'a ColumnFamily, Vec<PathBuf>)>,
     ) -> Result<(), KvError> {
+        let bulk_dir = self.root.join(BULK_DIR);
         let mut record = String::new();
         for (cf, paths) in files {
             let name = self
@@ -587,6 +668,14 @@ impl DbInner {
                 .map(|(n, _)| *n)
                 .ok_or_else(|| KvError::other("column family from another database"))?;
             for path in paths {
+                // Files in `bulk/` are recorded by name, so that the database
+                // directory can be moved
+                let path = match path.file_name() {
+                    Some(file_name) if path.parent() == Some(bulk_dir.as_path()) => {
+                        Path::new(file_name)
+                    }
+                    _ => path.as_path(),
+                };
                 let path = path.to_str().ok_or_else(|| {
                     KvError::other(format!(
                         "bulk-load file path {} is not valid UTF-8",
@@ -609,29 +698,108 @@ impl DbInner {
         Ok(())
     }
 
-    fn clear_bulk_load_record(&self) -> Result<(), KvError> {
-        self.meta.remove(BULK_LOAD_KEY)?;
-        // Durable before the caller deletes the files the record points to
+    /// Writes the data of every column family, without publishing any: whatever
+    /// can fail for lack of files, memory or disk space fails here.
+    fn prepare_bulk_load<'a>(
+        &self,
+        load: &BulkLoad<'a>,
+        scratch: &Path,
+    ) -> Result<Vec<sst::Publish<'a>>, KvError> {
+        let mut prepared = Vec::with_capacity(load.len());
+        for (position, (cf, paths)) in load.values().enumerate() {
+            self.failpoint(BulkLoadStep::Prepare, position)?;
+            prepared.push(sst::prepare(
+                &cf.keyspace,
+                paths,
+                cf.sealed_name(),
+                scratch,
+            )?);
+        }
+        Ok(prepared)
+    }
+
+    /// Publishes the prepared column families. Readers are blocked meanwhile.
+    fn publish_bulk_load(&self, prepared: Vec<sst::Publish<'_>>) -> Result<(), KvError> {
+        self.mark_bulk_load_applying()?;
+        let _visibility = self.block_visibility()?;
+        for (position, publish) in prepared.into_iter().enumerate() {
+            let published = match self.failpoint(BulkLoadStep::Publish, position) {
+                Ok(()) => publish(),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = published {
+                self.interrupted.store(true, Ordering::Release);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_bulk_load_applying(&self) -> Result<(), KvError> {
+        let Some(record) = self.meta.get(BULK_LOAD_KEY)? else {
+            return Err(KvError::other("internal error: no bulk load record"));
+        };
+        let mut marked = format!("{BULK_LOAD_APPLYING}\n").into_bytes();
+        marked.extend_from_slice(&record);
+        self.meta.insert(BULK_LOAD_KEY, marked)?;
         self.db.persist(PersistMode::SyncAll)?;
         Ok(())
     }
 
-    /// Completes a bulk load interrupted by a crash.
+    /// Fails if a test asked this step to; does nothing otherwise.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            unused_variables,
+            reason = "only fails in tests"
+        )
+    )]
+    fn failpoint(&self, step: BulkLoadStep, position: usize) -> Result<(), KvError> {
+        #[cfg(test)]
+        if *self
+            .fail_bulk_load
+            .lock()
+            .map_err(|_| KvError::poisoned())?
+            == Some((step, position))
+        {
+            return Err(KvError::other("injected bulk-load failure"));
+        }
+        Ok(())
+    }
+
+    fn clear_bulk_load_record(&self) -> Result<(), KvError> {
+        self.meta.remove(BULK_LOAD_KEY)?;
+        // Durable before the files the record points to are deleted
+        self.db.persist(PersistMode::SyncAll)?;
+        Ok(())
+    }
+
+    /// Completes a bulk load interrupted by a crash or a failure.
     ///
-    /// The files are verified before any ingestion, never panicking. A load
-    /// was never acknowledged to its caller before its record was cleared, so
-    /// when a file is missing, truncated, disordered or tampered the load is
-    /// abandoned: nothing is ingested, the record is cleared and the database
-    /// opens. Any other failure (e.g. a transient I/O error) fails the open and
-    /// keeps the record for the next attempt.
-    fn recover_bulk_load(&self) -> Result<(), KvError> {
+    /// The files are verified before any ingestion, never panicking. While the
+    /// record is not marked as being applied, nothing of the load was published
+    /// and no caller saw it succeed: if a file is missing, truncated,
+    /// disordered or tampered the load is abandoned, the record is cleared and
+    /// the database opens. Once publishing may have started, abandoning could
+    /// leave some column families loaded and others not: the open fails.
+    /// Any other failure (e.g. a transient I/O error) fails the open and keeps
+    /// the record for the next attempt.
+    ///
+    /// In a read-only handle this works on the private copy, and leaves the
+    /// files of the database alone.
+    fn recover_bulk_load(&self, scratch: &Path) -> Result<(), KvError> {
         let Some(record) = self.meta.get(BULK_LOAD_KEY)? else {
             return Ok(());
         };
         let record = std::str::from_utf8(&record)
             .map_err(|_| KvError::corruption("bulk-load record is not valid UTF-8"))?;
-        let mut by_cf = BTreeMap::<usize, (&ColumnFamily, Vec<PathBuf>)>::new();
-        for line in record.lines() {
+        let mut lines = record.lines().peekable();
+        let applying = lines.next_if_eq(&BULK_LOAD_APPLYING).is_some();
+        let bulk_dir = self.root.join(BULK_DIR);
+        let mut by_cf = BulkLoad::new();
+        for line in lines {
             let (name, path) = line
                 .split_once('\t')
                 .ok_or_else(|| KvError::corruption("invalid bulk-load record"))?;
@@ -640,31 +808,52 @@ impl DbInner {
                 .entry(cf.index)
                 .or_insert_with(|| (cf, Vec::new()))
                 .1
-                .push(PathBuf::from(path));
+                // An absolute path replaces the directory
+                .push(bulk_dir.join(path));
         }
-        // Re-ingesting a column family that was already ingested is harmless:
-        // the files hold the same keys and values.
         for (cf, paths) in by_cf.values() {
             match cf.verify_bulk_files(paths) {
                 Ok(()) => {}
-                Err(error) if is_unusable_file(&error) => {
+                Err(error) if is_unusable_file(&error) && !applying => {
                     self.clear_bulk_load_record()?;
-                    for (_, paths) in by_cf.values() {
-                        remove_leftover_files(paths);
+                    if self.writable {
+                        remove_staged_files(&by_cf);
                     }
                     return Ok(());
+                }
+                Err(error) if is_unusable_file(&error) => {
+                    return Err(KvError::corruption(format!(
+                        "a bulk load was interrupted while being applied and can no longer \
+                         be completed: {error}"
+                    )));
                 }
                 Err(error) => return Err(error),
             }
         }
-        for (cf, paths) in by_cf.values() {
-            sst::ingest(&cf.keyspace, paths, cf.sealed_name())?;
-        }
+        // Re-ingesting a column family that was already ingested is harmless:
+        // the files hold the same keys and values.
+        let ingestions = self.prepare_bulk_load(&by_cf, scratch)?;
+        self.publish_bulk_load(ingestions)?;
         self.clear_bulk_load_record()?;
-        for (_, paths) in by_cf.values() {
-            remove_leftover_files(paths);
+        if self.writable {
+            remove_staged_files(&by_cf);
         }
         Ok(())
+    }
+
+    /// Removes the links left by a load that ended without removing them.
+    fn remove_orphan_pending_files(&self) {
+        let Ok(entries) = fs::read_dir(self.root.join(BULK_DIR)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(PENDING_PREFIX) || name.starts_with("merge-") {
+                #[expect(unused_must_use, reason = "a leftover file only wastes space")]
+                fs::remove_file(entry.path());
+            }
+        }
     }
 
     fn backup_into(&self, target: &Path) -> Result<(), KvError> {
@@ -797,12 +986,24 @@ fn is_unusable_file(error: &KvError) -> bool {
     }
 }
 
-/// Removes files of a bulk load whose loader is gone.
-fn remove_leftover_files(paths: &[PathBuf]) {
-    for path in paths {
-        #[expect(unused_must_use, reason = "a leftover file only wastes space")]
-        fs::remove_file(path);
+/// Removes the files of a load that is over. Only called with the database's
+/// links, or with files whose loader is gone.
+fn remove_staged_files(load: &BulkLoad<'_>) {
+    for (_, paths) in load.values() {
+        for path in paths {
+            #[expect(unused_must_use, reason = "a leftover file only wastes space")]
+            fs::remove_file(path);
+        }
     }
+}
+
+/// Makes the creation of files in a directory durable.
+fn sync_directory(path: &Path) -> Result<(), KvError> {
+    #[cfg(unix)]
+    fs::File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 fn write_marker(path: &Path, vault: bool) -> Result<(), KvError> {
@@ -1333,3 +1534,6 @@ impl SstFileWriter {
 mod bulk_order_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bulk_atomic_tests;
