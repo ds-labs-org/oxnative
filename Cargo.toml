@@ -21,7 +21,9 @@ default = []
 vault = ["dep:chacha20poly1305", "dep:zeroize"]
 
 [dependencies]
-fjall = "3.1.13"
+# Until a fjall release has the fix for fjall-rs/fjall#333 (a snapshot could see
+# part of a write batch): https://github.com/fjall-rs/fjall/pull/377
+fjall = { git = "https://github.com/nka11/fjall", rev = "e252ecd5f7ed181118c70abd684268aab15d0092" }
 chacha20poly1305 = { version = "0.10.1", optional = true, features = ["std", "getrandom"] }
 zeroize = { version = "1.8", optional = true }
 
