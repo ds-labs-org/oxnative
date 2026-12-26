@@ -636,3 +636,250 @@ fn bulk_loads_and_backups_of_authenticated_data_are_refused_for_now() -> TestRes
     db.insert_stt_files(&[(plain, path)])?;
     Ok(())
 }
+
+// --- Known gaps found by the audit of #44: these tests fail until fixed ---
+
+/// `k1` and `k2` in one table, the removal of `k2` (with the addition of `k0`
+/// if asked) in a newer one, which is returned.
+fn removed_in_newer_table(path: &Path, add_k0: bool) -> Result<PathBuf, Box<dyn Error>> {
+    insert(&open(path)?, "index", &[b"k1", b"k2"])?;
+    raw(path, "index", fjall::Keyspace::rotate_memtable_and_wait)?;
+    let before = table_files(&path.join("fjall"))?;
+    {
+        let db = open(path)?;
+        let index = db.column_family("index")?;
+        let mut t = db.start_transaction()?;
+        t.remove(&index, b"k2");
+        if add_k0 {
+            t.insert_empty(&index, b"k0");
+        }
+        t.commit()?;
+    }
+    raw(path, "index", fjall::Keyspace::rotate_memtable_and_wait)?;
+    let after = table_files(&path.join("fjall"))?;
+    Ok(after.difference(&before).next().ok_or("no table")?.clone())
+}
+
+/// A removed key that lookups find again while a full iteration does not.
+fn assert_resurrection_detected(path: &Path) -> TestResult {
+    let db = open(path)?;
+    let index = db.column_family("index")?;
+    let reader = db.snapshot();
+    assert!(!scanned(reader.iter(&index))?.contains(&b"k2".to_vec()));
+    assert!(
+        reader.contains_key(&index, b"k2")?,
+        "the tampering has an effect"
+    );
+    assert!(is_corruption(&reader.verify(&index)));
+    Ok(())
+}
+
+#[test]
+#[ignore = "fails: verify() does not look up removed keys"]
+fn a_removed_key_brought_back_by_a_tombstone_filter_is_detected() -> TestResult {
+    let dir = TempDir::new()?;
+    let newer = removed_in_newer_table(dir.path(), false)?;
+    assert!(patch_blocks(&newer, FILTER_BLOCK, empty_filter)? > 0);
+    assert_resurrection_detected(dir.path())
+}
+
+#[test]
+#[ignore = "fails: verify() does not check the order of the levels"]
+fn a_removed_key_brought_back_by_reordering_levels_is_detected() -> TestResult {
+    let dir = TempDir::new()?;
+    let newer = removed_in_newer_table(dir.path(), true)?;
+    let keyspace = newer
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("no directory")?;
+    let current = fs::read(keyspace.join("current"))?;
+    let version = u64::from_le_bytes(current.get(..8).ok_or("short file")?.try_into()?);
+    let manifest = keyspace.join(format!("v{version}"));
+    let mut file = fs::read(&manifest)?;
+    // Seven levels: L0 has one run of one table, L1 to L5 are empty, L6 holds
+    // the older table. Swaps the two 33-byte table entries.
+    let at = file
+        .windows(6)
+        .position(|w| w == [7, 1, 1, 0, 0, 0])
+        .ok_or("unexpected manifest")?;
+    let (head, tail) = file.split_at_mut_checked(at + 49).ok_or("short manifest")?;
+    head.get_mut(at + 6..at + 39)
+        .ok_or("short manifest")?
+        .swap_with_slice(tail.get_mut(..33).ok_or("short manifest")?);
+    fs::write(&manifest, file)?;
+    assert_resurrection_detected(dir.path())
+}
+
+/// Recreates the column family `index` without compression, so that a test can
+/// edit its blocks in place. Someone tampering would compress them again.
+fn without_compression(path: &Path) -> TestResult {
+    drop(open(path)?);
+    let db = fjall::Database::builder(path.join("fjall")).open()?;
+    let index = db.keyspace("index", KeyspaceCreateOptions::default)?;
+    db.delete_keyspace(index)?;
+    db.keyspace("index", || {
+        KeyspaceCreateOptions::default()
+            .data_block_compression_policy(fjall::config::CompressionPolicy::disabled())
+    })?;
+    db.persist(fjall::PersistMode::SyncAll)?;
+    Ok(())
+}
+
+/// One table with one block of `count` keys `k00`, `k01`... with 100-byte values.
+fn table_with_values(path: &Path, count: u32) -> Result<PathBuf, Box<dyn Error>> {
+    without_compression(path)?;
+    {
+        let db = open(path)?;
+        let index = db.column_family("index")?;
+        let mut t = db.start_transaction()?;
+        for i in 0..count {
+            t.insert(&index, format!("k{i:02}").as_bytes(), &[7; 100]);
+        }
+        t.commit()?;
+    }
+    let before = table_files(&path.join("fjall"))?;
+    raw(path, "index", fjall::Keyspace::rotate_memtable_and_wait)?;
+    let after = table_files(&path.join("fjall"))?;
+    Ok(after.difference(&before).next().ok_or("no table")?.clone())
+}
+
+fn varint(data: &[u8], at: &mut usize) -> usize {
+    let (mut value, mut shift) = (0, 0);
+    while let Some(&byte) = data.get(*at) {
+        *at += 1;
+        value |= usize::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            break;
+        }
+        shift += 7;
+    }
+    value
+}
+
+/// Offset and length of each value of a data block.
+fn value_spans(data: &[u8]) -> Vec<(usize, usize)> {
+    let Some(&interval) = data.len().checked_sub(31).and_then(|at| data.get(at)) else {
+        return Vec::new();
+    };
+    let (mut at, mut spans) = (0, Vec::new());
+    while let Some(&kind) = data.get(at) {
+        if kind == 255 || interval == 0 {
+            break;
+        }
+        at += 1;
+        varint(data, &mut at);
+        if spans.len() % usize::from(interval) != 0 {
+            varint(data, &mut at);
+        }
+        let key_length = varint(data, &mut at);
+        at += key_length;
+        let length = if kind == 0 { varint(data, &mut at) } else { 0 };
+        spans.push((at, length));
+        at += length;
+    }
+    spans
+}
+
+/// Entries that look like a restart head followed by others, then the end.
+fn shadow(head: &str, rest: &[String]) -> Vec<u8> {
+    let length = |key: &str| u8::try_from(key.len()).unwrap_or(u8::MAX);
+    let mut out = vec![0, 0, length(head)];
+    out.extend_from_slice(head.as_bytes());
+    out.push(0);
+    for key in rest {
+        out.extend_from_slice(&[0, 0, 0, length(key)]);
+        out.extend_from_slice(key.as_bytes());
+        out.push(0);
+    }
+    out.push(255);
+    out
+}
+
+/// Writes `entries` inside the value of entry `entry`, which a scan of the whole
+/// block skips, and points the restart `restart` of the binary index at them.
+fn plant(data: &mut [u8], entry: usize, restart: usize, entries: &[u8]) {
+    let Some(&(at, length)) = value_spans(data).get(entry) else {
+        return;
+    };
+    let trailer = data.len() - 31;
+    let step = data.get(trailer + 1).map_or(0, |&s| usize::from(s));
+    let Some(index) = data.get(trailer + 6..trailer + 10) else {
+        return;
+    };
+    let index = index
+        .iter()
+        .rev()
+        .fold(0, |n, &b| (n << 8) | usize::from(b));
+    let slot = index + restart * step;
+    if entries.len() > length {
+        return;
+    }
+    if let Some(target) = data.get_mut(at..at + entries.len()) {
+        target.copy_from_slice(entries);
+    }
+    if let (Some(target), Some(source)) = (
+        data.get_mut(slot..slot + step),
+        at.to_le_bytes().get(..step),
+    ) {
+        target.copy_from_slice(source);
+    }
+}
+
+#[test]
+#[ignore = "fails: verify() does not check the binary index of blocks"]
+fn a_key_added_behind_the_binary_index_is_detected() -> TestResult {
+    let dir = TempDir::new()?;
+    let table = table_with_values(dir.path(), 20)?;
+    patch_blocks(&table, DATA_BLOCK, |data| {
+        if value_spans(data).len() == 20 {
+            let rest = ["k18x".to_owned(), "k19".to_owned()];
+            plant(data, 0, 1, &shadow("k18!", &rest));
+        }
+    })?;
+    patch_blocks(&table, FILTER_BLOCK, |data| {
+        if let Some(bits) = data.get_mut(22..) {
+            bits.fill(0xff);
+        }
+    })?;
+    let db = open(dir.path())?;
+    let index = db.column_family("index")?;
+    let reader = db.snapshot();
+    assert!(!scanned(reader.iter(&index))?.contains(&b"k18x".to_vec()));
+    assert!(
+        reader.contains_key(&index, b"k18x")?,
+        "the tampering has an effect"
+    );
+    assert!(is_corruption(&reader.verify(&index)));
+    Ok(())
+}
+
+#[test]
+#[ignore = "fails: verify() does not check the binary index of blocks"]
+fn keys_hidden_from_range_removals_by_the_binary_index_are_detected() -> TestResult {
+    let dir = TempDir::new()?;
+    let table = table_with_values(dir.path(), 40)?;
+    patch_blocks(&table, DATA_BLOCK, |data| {
+        if value_spans(data).len() == 40 {
+            let rest = (31..40).map(|i| format!("k{i}")).collect::<Vec<_>>();
+            plant(data, 1, 1, &shadow("k2~", &["k30".to_owned()]));
+            plant(data, 0, 2, &shadow("k30~", &rest));
+        }
+    })?;
+    let db = open(dir.path())?;
+    let index = db.column_family("index")?;
+    assert_eq!(
+        scanned(db.snapshot().scan_prefix(&index, b"k3"))?.len(),
+        2,
+        "the tampering has an effect"
+    );
+    let mut t = db.start_transaction()?;
+    t.remove_range(&index, b"k3", b"k4");
+    t.commit()?;
+    let left = scanned(db.snapshot().iter(&index))?
+        .into_iter()
+        .filter(|key| key.starts_with(b"k3"))
+        .count();
+    assert!(left > 0, "the removal missed keys");
+    assert!(is_corruption(&verify(&db, "index")));
+    Ok(())
+}
