@@ -677,3 +677,32 @@ fn filters_and_indexes_are_partitioned_at_every_level() -> TestResult {
     assert_eq!(everywhere, config.index_block_partitioning_policy);
     Ok(())
 }
+
+/// fjall only says "unrecoverable" for a file it does not expect among the
+/// tables, such as the `.nfs` file left by NFS: the error must name it (#31).
+#[test]
+fn a_stray_file_among_the_tables_is_named() -> TestResult {
+    let dir = TempDir::new()?;
+    drop(open(dir.path())?);
+    let tables = fs::read_dir(dir.path().join(FJALL_DIR).join("keyspaces"))?
+        .next()
+        .ok_or("no keyspace")??
+        .path()
+        .join("tables");
+    fs::create_dir_all(&tables)?;
+    let stray = tables.join(".nfs000000000000000100000001");
+    fs::write(&stray, b"left by NFS")?;
+
+    for result in [
+        open(dir.path()).map(drop),
+        Db::open_read_only(dir.path(), definitions()).map(drop),
+    ] {
+        let message = result.err().ok_or("the open succeeded")?.to_string();
+        assert!(message.contains(&stray.display().to_string()), "{message}");
+    }
+    assert!(stray.exists(), "nothing is deleted");
+
+    fs::remove_file(&stray)?;
+    drop(open(dir.path())?);
+    Ok(())
+}
