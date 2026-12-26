@@ -288,8 +288,14 @@ that accepts it. Its bulk loader must create the `id2str` files with
 
 Checked on 2026-12-24 against fjall 3.1.13 / lsm-tree 3.1.10.
 
-- [fjall#333](https://github.com/fjall-rs/fjall/issues/333),
-  [fjall#372](https://github.com/fjall-rs/fjall/issues/372) and
+Until a release has the fix for fjall#333, `Cargo.toml` pins fjall to a commit
+of [nka11/fjall](https://github.com/nka11/fjall), the branch of
+[fjall#377](https://github.com/fjall-rs/fjall/pull/377): fjall 3.1.13, a few
+unreleased commits of its main branch, and that fix. Go back to the crates.io
+release once it has it.
+
+- [fjall#333](https://github.com/fjall-rs/fjall/issues/333) (fixed in the
+  pinned commit), [fjall#372](https://github.com/fjall-rs/fjall/issues/372) and
   [fjall#373](https://github.com/fjall-rs/fjall/issues/373): snapshots opened,
   and latest-state reads done, while a batch is being committed can see part of
   it. Worked around here: `Transaction::commit` makes new snapshots and
