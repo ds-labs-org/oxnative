@@ -127,6 +127,56 @@ fn iteration_gives_the_values_of_its_snapshot() -> TestResult {
 }
 
 #[test]
+fn a_scan_stopped_by_a_damaged_table_reports_it() -> TestResult {
+    let dir = TempDir::new()?;
+    let total = 2000;
+    let before = {
+        let db = open(dir.path())?;
+        let cf = db.column_family("a")?;
+        let mut file = db.new_sst_file()?;
+        for n in 0..total {
+            file.insert(format!("{n:05}").as_bytes(), &[b'x'; 100])?;
+        }
+        db.insert_stt_files(&[(cf.clone(), file.finish()?)])?;
+        db.snapshot().len(&cf)?
+    };
+    assert_eq!(before, total);
+
+    // The block of a key in the middle, found by the key itself
+    let mut damaged = 0;
+    for keyspace in fs::read_dir(dir.path().join(FJALL_DIR).join("keyspaces"))? {
+        for table in fs::read_dir(keyspace?.path().join("tables"))? {
+            let path = table?.path();
+            let mut content = fs::read(&path)?;
+            if let Some(at) = content.windows(5).position(|w| w == b"01000") {
+                content[at] ^= 1;
+                fs::write(&path, content)?;
+                damaged += 1;
+            }
+        }
+    }
+    assert_eq!(damaged, 1);
+
+    let db = open(dir.path())?;
+    let cf = db.column_family("a")?;
+    let mut transaction = db.start_readable_transaction()?;
+    transaction.insert(&cf, b"99999", b"pending");
+    for reader in [db.snapshot(), transaction.reader()] {
+        let mut iter = reader.iter(&cf);
+        let mut count = 0;
+        while iter.is_valid() {
+            count += 1;
+            iter.next();
+        }
+        assert!(count > 0 && count < total, "{count} keys read");
+        assert!(iter.status().is_err(), "the end is not the real one");
+        assert!(iter.value()?.is_none());
+        reader.len(&cf).unwrap_err();
+    }
+    Ok(())
+}
+
+#[test]
 fn readable_transaction_merges_pending_writes() -> TestResult {
     let dir = TempDir::new()?;
     let db = open(dir.path())?;

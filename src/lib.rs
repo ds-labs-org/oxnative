@@ -1506,12 +1506,14 @@ impl Iter<'_> {
         self.cursor.advance();
     }
 
-    /// The current key, or `None` once the cursor is exhausted.
+    /// The current key, or `None` once the cursor is exhausted or stopped by a
+    /// read error, which only [`Iter::status`] tells apart.
     pub fn key(&self) -> Option<&[u8]> {
         self.cursor.key()
     }
 
-    /// The value of the current key, or `None` once the cursor is exhausted.
+    /// The value of the current key, or `None` once the cursor is exhausted or
+    /// stopped by a read error, which only [`Iter::status`] tells apart.
     ///
     /// The cursor has already read it, so this is much faster than
     /// [`Reader::get`] with each key. In a vault column family, each call
