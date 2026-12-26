@@ -24,7 +24,8 @@ is only an ordered key-value engine with:
 - point `get` / `contains_key`;
 - point-in-time snapshots (`Db::snapshot`) that are `Clone + Send + Sync` and
   outlive the borrow of `Db` (`Reader<'static>`);
-- ordered iteration over keys, whole column family or by prefix;
+- ordered iteration over keys and their values, whole column family or by
+  prefix;
 - atomic write batches with `insert`, `remove`, `remove_range` (`Transaction`);
 - read-your-writes transactions: a snapshot plus pending writes, visible to
   `get` and to iteration through `ReadableTransaction::reader`;
