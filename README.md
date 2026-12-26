@@ -282,6 +282,10 @@ that accepts it. Its bulk loader must create the `id2str` files with
   one thread, whereas RocksDB only links the files it is given.
 - All commits go through one lock, and new snapshots and latest-state reads wait
   while a commit is applied.
+- Keep the database on a local disk. On NFS, a process killed while a
+  compaction was replacing tables can leave a `.nfs…` file among them, and
+  fjall then refuses to open the database. Nothing is lost: the error names the
+  file, which can be moved out of the database once no machine has it open.
 - Column families created before #30 was fixed keep fjall's default: one filter
   and one index per table above the fourth level. After a large bulk load, point
   reads in them are slow (hundreds of microseconds instead of a few) until

@@ -167,7 +167,9 @@ impl Db {
         {
             builder = builder.max_cached_files(Some(max_open_files));
         }
-        let db = builder.open()?;
+        let db = builder
+            .open()
+            .map_err(|e| explain_open_error(e, &path.join(FJALL_DIR)))?;
         verify_vault_state(&db, path, vault, created, true)?;
         let inner = DbInner::new(db, column_families, vault, path, true, None)?;
         inner.recover_bulk_load(&path.join(BULK_DIR))?;
@@ -244,7 +246,9 @@ impl Db {
         }
         let copy = PrivateCopy::create(&source, path)?;
         let scratch = copy.path().to_path_buf();
-        let db = fjall::Database::builder(copy.path()).open()?;
+        let db = fjall::Database::builder(copy.path())
+            .open()
+            .map_err(|e| explain_open_error(e, &source))?;
         verify_vault_state(&db, path, vault, false, false)?;
         let inner = DbInner::new(db, column_families, vault, path, false, Some(copy))?;
         // A load interrupted by a crash is completed in the private copy, so
@@ -912,6 +916,43 @@ fn keyspace_options() -> KeyspaceCreateOptions {
         .data_block_compression_policy(CompressionPolicy::all(CompressionType::Lz4))
         .filter_block_partitioning_policy(PartitioningPolicy::all(true))
         .index_block_partitioning_policy(PartitioningPolicy::all(true))
+}
+
+/// Names the files that make fjall refuse to open the database in `directory`,
+/// if there are any: its own error only says "unrecoverable" (#31).
+fn explain_open_error(error: fjall::Error, directory: &Path) -> KvError {
+    let strays = if matches!(error, fjall::Error::Storage(_)) {
+        stray_table_files(directory)
+    } else {
+        Vec::new()
+    };
+    if strays.is_empty() {
+        return error.into();
+    }
+    KvError::corruption(format!(
+        "cannot open the database ({error}). Its tables directories hold files that are \
+         not tables: {}. NFS leaves a `.nfs` file when a file is deleted while open. Once no \
+         process on any machine has the database open, move these files out of it",
+        strays.join(", ")
+    ))
+}
+
+/// The files of the tables directories that lsm-tree does not accept. This only
+/// improves an error message, so what cannot be read is skipped.
+fn stray_table_files(directory: &Path) -> Vec<String> {
+    let entries = |path: PathBuf| fs::read_dir(path).into_iter().flatten().flatten();
+    let mut strays: Vec<String> = entries(directory.join("keyspaces"))
+        .flat_map(|keyspace| entries(keyspace.path().join("tables")))
+        .filter(|file| {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            // lsm-tree skips the files macOS adds
+            name != ".DS_Store" && !name.starts_with("._") && name.parse::<u64>().is_err()
+        })
+        .map(|file| file.path().display().to_string())
+        .collect();
+    strays.sort();
+    strays
 }
 
 /// Creates the database directory, or checks that an existing one belongs to
