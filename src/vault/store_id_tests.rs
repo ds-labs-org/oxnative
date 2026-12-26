@@ -29,6 +29,7 @@ fn options() -> VaultOptions {
     VaultOptions {
         key: VaultKey::new(KEY),
         vault_column_families: vec!["secret"],
+        authenticated_column_families: vec![],
     }
 }
 

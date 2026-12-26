@@ -71,6 +71,16 @@ const VAULT_CFS_KEY: &[u8] = b"vault_cfs";
 /// Key of the random identifier of a vaulted database in [`META_KEYSPACE`].
 /// Every sealed value is bound to it, the key check included.
 const STORE_ID_KEY: &[u8] = b"store_id";
+/// Key of the encoded set of authenticated column families in
+/// [`META_KEYSPACE`], which the key check is bound to. Absent if there is none.
+#[cfg(feature = "vault")]
+const VAULT_AUTH_CFS_KEY: &[u8] = b"vault_auth_cfs";
+/// Key of the sealed MAC key of the set hashes in [`META_KEYSPACE`].
+#[cfg(feature = "vault")]
+const SET_KEY_KEY: &[u8] = b"set_key";
+/// Key of the sealed set hashes in [`META_KEYSPACE`].
+#[cfg(feature = "vault")]
+const SET_HASH_KEY: &[u8] = b"set_hash";
 
 /// Without the `vault` feature no database can be opened as vaulted.
 #[cfg(not(feature = "vault"))]
@@ -122,6 +132,9 @@ enum BulkLoadStep {
 struct DbInner {
     /// Of a vault bound to it.
     store_id: Option<[u8; 16]>,
+    /// Of a vault with authenticated column families.
+    #[cfg(feature = "vault")]
+    set_hashes: Option<Arc<vault::set_hash::SetHashes>>,
     db: fjall::Database,
     meta: fjall::Keyspace,
     column_families: Vec<(&'static str, ColumnFamily)>,
@@ -369,6 +382,13 @@ impl Db {
         value: &[u8],
     ) -> Result<(), KvError> {
         self.inner.check_writable("Insert")?;
+        #[cfg(feature = "vault")]
+        if column_family.authenticated.is_some() {
+            // The set hash is updated in the same batch
+            let mut overlay = Overlay::default();
+            overlay.insert(column_family.index, key, value);
+            return self.inner.commit(&overlay);
+        }
         let _commit = self.inner.lock_commit()?;
         Ok(column_family
             .keyspace
@@ -467,6 +487,8 @@ impl Db {
         for (cf, paths) in by_cf.values() {
             cf.verify_bulk_files(paths)?;
         }
+        #[cfg(feature = "vault")]
+        DbInner::refuse_authenticated("bulk loading", by_cf.values().map(|(cf, _)| *cf))?;
         let _commit = self.inner.lock_commit()?;
         let scratch = self.inner.root.join(BULK_DIR);
         // The database's own links: a load that has to be completed later does
@@ -500,6 +522,11 @@ impl Db {
     pub fn backup(&self, target_directory: &Path) -> Result<(), KvError> {
         // A backup would keep a load published in part, without what completes it
         self.inner.check_not_interrupted()?;
+        #[cfg(feature = "vault")]
+        DbInner::refuse_authenticated(
+            "a backup",
+            self.inner.column_families.iter().map(|(_, cf)| cf),
+        )?;
         #[expect(clippy::create_dir, reason = "the target must not exist yet")]
         fs::create_dir(target_directory)?;
         let result = self.inner.backup_into(target_directory);
@@ -538,6 +565,20 @@ impl DbInner {
             }
             None => None,
         };
+        #[cfg(feature = "vault")]
+        let set_hashes = match (vault, &vault_key, store) {
+            (Some(v), Some(key), Some(store)) if !v.authenticated_column_families.is_empty() => {
+                let mut names = v.authenticated_column_families.clone();
+                names.sort_unstable();
+                names.dedup();
+                let seal = vault::set_hash::meta_seal(Arc::clone(key), store);
+                let meta = db.keyspace(META_KEYSPACE, KeyspaceCreateOptions::default)?;
+                Some(Arc::new(vault::set_hash::SetHashes::open(
+                    seal, meta, names,
+                )?))
+            }
+            _ => None,
+        };
         let mut column_families = Vec::with_capacity(names.len());
         for (index, name) in names.into_iter().enumerate() {
             if name.is_empty() || name.len() > usize::from(u8::MAX) || name == META_KEYSPACE {
@@ -559,6 +600,10 @@ impl DbInner {
                         .zip(vault_key.as_ref())
                         .filter(|(v, _)| v.vault_column_families.contains(&name))
                         .map(|(_, key)| vault::Seal::new(Arc::clone(key), name, store)),
+                    #[cfg(feature = "vault")]
+                    authenticated: set_hashes
+                        .as_ref()
+                        .and_then(|h| Some((Arc::clone(h), h.position(name)?))),
                 },
             ));
         }
@@ -569,6 +614,8 @@ impl DbInner {
         let store_id = None;
         Ok(Self {
             store_id,
+            #[cfg(feature = "vault")]
+            set_hashes,
             db,
             meta,
             column_families,
@@ -655,15 +702,25 @@ impl DbInner {
     fn commit(&self, overlay: &Overlay) -> Result<(), KvError> {
         let _commit = self.lock_commit()?;
         let mut batch = self.db.batch();
+        #[cfg(feature = "vault")]
+        let mut hashes = None;
         for &index in overlay.cleared.keys() {
             let cf = self.column_family_at(index)?;
             for key in overlay.keys_to_clear(index, &cf.keyspace)? {
+                // Keys of the committed state: each one leaves the set
+                #[cfg(feature = "vault")]
+                self.account(&mut hashes, cf, &key, false)?;
                 batch.remove(&cf.keyspace, key);
             }
         }
         for (&index, writes) in &overlay.writes {
             let cf = self.column_family_at(index)?;
             for (key, value) in writes {
+                // Only a key entering or leaving the set changes its hash
+                #[cfg(feature = "vault")]
+                if cf.authenticated.is_some() && cf.keyspace.contains_key(key)? != value.is_some() {
+                    self.account(&mut hashes, cf, key, value.is_some())?;
+                }
                 match value {
                     Some(value) => {
                         batch.insert(&cf.keyspace, key.as_slice(), cf.seal(key, value)?.as_ref())
@@ -672,11 +729,56 @@ impl DbInner {
                 }
             }
         }
+        #[cfg(feature = "vault")]
+        if let (Some(set_hashes), Some(record)) = (&self.set_hashes, hashes) {
+            batch.insert(set_hashes.meta(), SET_HASH_KEY, set_hashes.seal(&record)?);
+        }
         // fjall applies a batch key by key: without this lock, latest-state reads
         // see the keys already applied (fjall#372), and so do new snapshots if a
         // flush or a compaction finishes meanwhile (fjall#333, fjall#373)
         let _visibility = self.block_visibility()?;
         Ok(batch.commit()?)
+    }
+
+    /// Updates the set hash of `column_family`, if authenticated, for a key
+    /// entering or leaving it. `record` is read at the first change. Call with
+    /// the commit lock held.
+    #[cfg(feature = "vault")]
+    fn account(
+        &self,
+        record: &mut Option<vault::set_hash::Record>,
+        column_family: &ColumnFamily,
+        key: &[u8],
+        added: bool,
+    ) -> Result<(), KvError> {
+        let (Some(set_hashes), Some((_, position))) =
+            (&self.set_hashes, &column_family.authenticated)
+        else {
+            return Ok(());
+        };
+        if let Some(record) = record {
+            return set_hashes.toggle(record, *position, key, added);
+        }
+        let stored = set_hashes.meta().get(SET_HASH_KEY)?;
+        let mut read = set_hashes.read(stored.as_deref())?;
+        set_hashes.toggle(&mut read, *position, key, added)?;
+        *record = Some(read);
+        Ok(())
+    }
+
+    /// Fails for authenticated column families, which `operation` does not yet
+    /// keep the set hashes of.
+    #[cfg(feature = "vault")]
+    fn refuse_authenticated<'a>(
+        operation: &str,
+        mut column_families: impl Iterator<Item = &'a ColumnFamily>,
+    ) -> Result<(), KvError> {
+        if column_families.any(|cf| cf.authenticated.is_some()) {
+            return Err(KvError::other(format!(
+                "{operation} of authenticated column families is not supported yet"
+            )));
+        }
+        Ok(())
     }
 
     /// Links (or copies, across file systems) the files of a load into
@@ -1206,6 +1308,7 @@ fn verify_vault_state(
     #[cfg(feature = "vault")]
     {
         let wanted = vault::encode_column_families(&vault.vault_column_families)?;
+        let authenticated = vault::encode_column_families(&vault.authenticated_column_families)?;
         match stored {
             Some(stored) => {
                 let recorded = meta
@@ -1217,8 +1320,11 @@ fn verify_vault_state(
                         "the store id of the vault does not agree with its marker file",
                     ));
                 }
-                vault::verify_check(&vault.key, store.as_ref(), &recorded, &stored)?;
-                if *recorded == *wanted {
+                let recorded_auth = meta.get(VAULT_AUTH_CFS_KEY)?;
+                let recorded_auth = recorded_auth.as_deref().unwrap_or_default();
+                let sets = vault::checked_sets(&recorded, recorded_auth);
+                vault::verify_check(&vault.key, store.as_ref(), &sets, &stored)?;
+                if *recorded == *wanted && recorded_auth == authenticated {
                     // Vaults created before this record get it now
                     if writable && !root.join(VAULT_CREATED_FILE).exists() {
                         db.persist(PersistMode::SyncAll)?;
@@ -1227,8 +1333,8 @@ fn verify_vault_state(
                     Ok(())
                 } else {
                     Err(KvError::other(
-                        "the vault column families differ from those the database was created \
-                         with",
+                        "the vault or authenticated column families differ from those the \
+                         database was created with",
                     ))
                 }
             }
@@ -1249,11 +1355,23 @@ fn verify_vault_state(
                 let mut batch = db.batch();
                 batch.insert(&meta, STORE_ID_KEY, store);
                 batch.insert(&meta, VAULT_CFS_KEY, wanted.as_slice());
+                let sets = vault::checked_sets(&wanted, &authenticated);
                 batch.insert(
                     &meta,
                     VAULT_CHECK_KEY,
-                    vault::new_check(&vault.key, Some(&store), &wanted)?,
+                    vault::new_check(&vault.key, Some(&store), &sets)?,
                 );
+                if !authenticated.is_empty() {
+                    let mut names = vault.authenticated_column_families.clone();
+                    names.sort_unstable();
+                    names.dedup();
+                    let key = Arc::new(vault.key.clone());
+                    let seal = vault::set_hash::meta_seal(key, store);
+                    let (set_key, set_hash) = vault::set_hash::new_records(&seal, names.len())?;
+                    batch.insert(&meta, VAULT_AUTH_CFS_KEY, authenticated.as_slice());
+                    batch.insert(&meta, SET_KEY_KEY, set_key);
+                    batch.insert(&meta, SET_HASH_KEY, set_hash);
+                }
                 batch.commit()?;
                 db.persist(PersistMode::SyncAll)?;
                 record_vault_created(root)
@@ -1297,12 +1415,17 @@ fn check_vault_column_families(
     vault: Option<&VaultOptions>,
 ) -> Result<(), KvError> {
     if let Some(vault) = vault
-        && let Some(unknown) = vault.vault_column_families.iter().find(|name| {
-            **name != DEFAULT_COLUMN_FAMILY && !definitions.iter().any(|d| d.name == **name)
-        })
+        && let Some(unknown) = vault
+            .vault_column_families
+            .iter()
+            .chain(&vault.authenticated_column_families)
+            .find(|name| {
+                **name != DEFAULT_COLUMN_FAMILY && !definitions.iter().any(|d| d.name == **name)
+            })
     {
         return Err(KvError::other(format!(
-            "vault column family {unknown:?} is not a column family of the database"
+            "vault or authenticated column family {unknown:?} is not a column family of the \
+             database"
         )));
     }
     Ok(())
@@ -1337,6 +1460,10 @@ pub struct ColumnFamily {
     /// Present for vault column families: encrypts their values.
     #[cfg(feature = "vault")]
     seal: Option<vault::Seal>,
+    /// Present for authenticated column families: the set hashes and the
+    /// position of this one.
+    #[cfg(feature = "vault")]
+    authenticated: Option<(Arc<vault::set_hash::SetHashes>, usize)>,
 }
 
 impl ColumnFamily {
@@ -1542,6 +1669,26 @@ impl<'a> Reader<'a> {
         }
         iter.status()?;
         Ok(count)
+    }
+
+    /// Fails if keys of an authenticated column family were added or removed
+    /// other than through this crate. It reads the whole column family. In a
+    /// transaction, it checks the committed state, not the pending writes.
+    #[cfg(feature = "vault")]
+    pub fn verify(&self, column_family: &ColumnFamily) -> Result<(), KvError> {
+        let Some((set_hashes, position)) = &column_family.authenticated else {
+            return Err(KvError::other("this column family is not authenticated"));
+        };
+        let snapshot = match &self.kind {
+            ReaderKind::Snapshot { snapshot, .. } => snapshot,
+            ReaderKind::Transaction { snapshot, .. } => *snapshot,
+        };
+        let stored = snapshot.get(set_hashes.meta(), SET_HASH_KEY)?;
+        let mut record = set_hashes.read(stored.as_deref())?;
+        let keys = snapshot
+            .iter(&column_family.keyspace)
+            .map(|entry| Ok(entry.key()?));
+        set_hashes.check(&mut record, *position, keys)
     }
 
     /// Whether a column family has no keys.

@@ -118,7 +118,8 @@ Protected: an attacker who obtains the database directory, a `backup()` of it
 or a bulk-load file (disk theft, stolen backup, shared snapshot) without the
 key cannot read the **values** of the vault column families, and cannot forge
 or alter a value, or move one to another key or column family, without
-detection. Authenticity is per value only (see "Integrity" below).
+detection. Authenticity is per value only (see "Integrity" below), except for
+the set of keys of authenticated column families.
 
 Not protected:
 
@@ -147,6 +148,9 @@ Not protected:
   Vaults created before the store id (`vault 1` in their marker) stay unbound:
   there, sealed bytes copied between databases that share a key are accepted.
   `Db::is_bound_to_store` tells them apart.
+- **Removed or added keys** are only detected in authenticated column families,
+  and only when `Reader::verify` is called (see below): reads do not check.
+  Restoring an older copy of the whole database is still accepted.
 - Key management: this crate takes the 32 bytes and nothing else. Where the key
   is stored, how it is derived and who may read it is the caller's business.
 
@@ -184,6 +188,22 @@ Not protected:
 - No rotation yet: the sealed format reserves a key id, so it can be added
   without a format change (backlog #9).
 
+### Authenticated key sets
+
+`VaultOptions::authenticated_column_families` names column families, vaulted or
+not, whose set of keys is authenticated: for each, `oxnative` keeps the number
+of keys and the XOR of a keyed hash of every key, under a random key of its own,
+sealed, and updated in the same batch as the write. `Reader::verify` reads the
+whole column family and fails if a key was added or removed other than through
+this crate, including removals that fjall or a damaged file would hide.
+
+- Keys only: values are not covered. Vault values have their own tags.
+- The set is chosen when the database is created and cannot change. It needs a
+  vault bound to a store id.
+- Writing a key costs one lookup, to tell whether it is new.
+- Not yet supported for authenticated column families: bulk loads and
+  `Db::backup`, which are refused.
+
 ### API
 
 ```rust,ignore
@@ -197,6 +217,7 @@ let db = Db::open_read_write_with_vault(
     VaultOptions {
         key,
         vault_column_families: vec!["id2str"],
+        authenticated_column_families: vec!["spog", "posg", "ospg"],
     },
 )?;
 // then use `get`, `insert`, transactions, `iter`, `scan_prefix`, `new_sst_file_for`
