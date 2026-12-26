@@ -131,17 +131,22 @@ Not protected:
 - A running process: the key and the decrypted values are in its memory, and
   anyone who can read it or call the API has the data. Every `VaultKey` is
   zeroized when dropped, which is best effort.
-- Integrity is limited to the pair (column family name, record key). The
-  associated data does not contain a version, a database identifier or any
-  other context, so:
+- The store id only protects against moving **part** of another vault. It is
+  stored in the database, so someone who copies it with the key check, the
+  column family set and the values of another vault of the same key gets a
+  database that opens with that vault's values. To detect this, keep
+  `Db::store_id` outside the database and compare it after opening, or use one
+  key per database.
+- Integrity is limited to the triple (store id, column family name, record
+  key). The associated data does not contain a version, so:
   - a value can be **replayed**: an older sealed value copied back under its
     own key and column family opens without error, and returns stale data;
-  - sealed bytes can be transplanted between databases that share a key: a
-    sealed value copied from one database into the same column family and key
-    of another database with the same key is accepted;
+  - a database and its backups share a store id, so values move between them;
   - restoring an older copy of the whole directory is valid, for the same
     reason.
-  Use a distinct key per database to rule out transplants.
+  Vaults created before the store id (`vault 1` in their marker) stay unbound:
+  there, sealed bytes copied between databases that share a key are accepted.
+  `Db::is_bound_to_store` tells them apart.
 - Key management: this crate takes the 32 bytes and nothing else. Where the key
   is stored, how it is derived and who may read it is the caller's business.
 
@@ -149,10 +154,11 @@ Not protected:
 
 - Cipher: XChaCha20-Poly1305 (RustCrypto), with a random 24-byte nonce per
   value.
-- Only values are encrypted. The associated data is the column family name and
-  the record key, so a sealed value copied under another key or into another
-  column family fails to open. It does not bind a version or a database, see
-  the threat model.
+- Only values are encrypted. The associated data is the store id, the column
+  family name and the record key, so a sealed value copied under another key,
+  into another column family or into another database fails to open (see the
+  threat model for copies of a whole vault). It does
+  not bind a version, see the threat model.
 - Fail closed: a missing key, a wrong key (checked at open with a sealed key
   check stored in `_oxnative_meta`), a damaged value or a vault column family
   name that is not among the column families all return an error. Nothing is
@@ -165,6 +171,8 @@ Not protected:
   the end of a damaged journal while the key check survives, and the journal is
   already cut when the open is refused: restore from a backup.
 - Plain and vault column families coexist in one database.
+- A vault without data is new whatever its marker says, and is created bound to
+  a store id. The marker is written whole, by linking a synced temporary file.
 - A database is vaulted or plain for its whole life, decided at creation. A
   plain database is never converted, and a vaulted one cannot be opened
   without its key (nor by a build without the feature).
@@ -172,7 +180,7 @@ Not protected:
   opens with the same key, through `Db::open_read_write_with_vault` or
   `Db::open_read_only_with_vault` (the plain `open_*` functions refuse it). `Db::new_sst_file_for` seals the values of a bulk
   file of a vault column family; such a file only loads into that column
-  family of a database with the same key.
+  family of the database it was made for, or of its backups.
 - No rotation yet: the sealed format reserves a key id, so it can be added
   without a format change (backlog #9).
 
@@ -212,7 +220,7 @@ column families (and `insert_stt_files` refuses such files for them).
   ```text
   oxnative 2
   engine fjall 3
-  vault 1
+  vault 2
   ```
 
   The first line differs from the `oxnative 1` of plain databases, so builds
@@ -221,12 +229,14 @@ column families (and `insert_stt_files` refuses such files for them).
   `vault 1` line) still open; a `vault` line with another version is refused.
   A plain database keeps the two-line marker `oxnative 1` / `engine fjall 3`.
 - Each stored value of a vault column family is
-  `format version (1 byte, 1) || key id (1 byte, 0) || nonce (24) || ciphertext || tag (16)`:
+  `format version (1 byte, 2) || key id (1 byte, 0) || nonce (24) || ciphertext || tag (16)`:
   42 bytes of overhead. Values are not compressible after encryption, so the
   LZ4 setting does not help on them.
-- Associated data: `format version || key id || len(column family) as u64 LE
-  || column family name || record key`.
-- `_oxnative_meta` holds `vault_check`, a sealed constant bound to its location,
+- Associated data: `format version || key id || store id (16) || len(column
+  family) as u64 LE || column family name || record key`. Vaults without a
+  store id have format version 1 and no store id there.
+- `_oxnative_meta` holds `store_id`, 16 random bytes drawn when the vault is
+  created, `vault_check`, a sealed constant bound to its location,
   which tells a wrong key from a right one without reading user data, and
   `vault_cfs`, the sorted set of vault column families the check is bound to. An
   open whose set differs is refused.

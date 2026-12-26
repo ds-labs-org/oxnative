@@ -99,6 +99,11 @@ fn populated(path: &Path) -> TestResult {
 
 // --- round trips ---
 
+fn store_id(path: &Path) -> Result<Option<StoreId>, Box<dyn Error>> {
+    let stored = raw_get(path, META_KEYSPACE, STORE_ID_KEY)?;
+    Ok(parse_store_id(stored.as_deref())?)
+}
+
 #[test]
 fn db_insert_and_get_round_trip_on_a_vault_cf() -> TestResult {
     let dir = TempDir::new()?;
@@ -314,7 +319,13 @@ fn vault_values_are_sealed_on_disk_and_keys_stay_plaintext() -> TestResult {
             !raw.windows(VALUE.len()).any(|w| w == VALUE),
             "plaintext must not be stored"
         );
-        let plaintext = open(&VaultKey::new(KEY_A), SECRET, key, &raw)?;
+        let plaintext = open(
+            &VaultKey::new(KEY_A),
+            store_id(dir.path())?.as_ref(),
+            SECRET,
+            key,
+            &raw,
+        )?;
         assert_eq!(plaintext, VALUE, "bound to the cf name and the record key");
     }
     Ok(())

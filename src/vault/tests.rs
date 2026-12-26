@@ -72,8 +72,8 @@ fn vault_key_is_zeroized() {
 fn seal_open_round_trip() -> TestResult {
     let k = key(KEY_A);
     for plaintext in [&b""[..], b"x", b"hello vault", &[0_u8; 4096][..]] {
-        let sealed = seal(&k, "cf", b"key", plaintext)?;
-        assert_eq!(open(&k, "cf", b"key", &sealed)?, plaintext);
+        let sealed = seal(&k, None, "cf", b"key", plaintext)?;
+        assert_eq!(open(&k, None, "cf", b"key", &sealed)?, plaintext);
     }
     Ok(())
 }
@@ -82,8 +82,8 @@ fn seal_open_round_trip() -> TestResult {
 fn seal_round_trips_empty_record_key_and_binary_data() -> TestResult {
     let k = key(KEY_A);
     let plaintext: Vec<u8> = (0..=255).collect();
-    let sealed = seal(&k, "cf", b"", &plaintext)?;
-    assert_eq!(open(&k, "cf", b"", &sealed)?, plaintext);
+    let sealed = seal(&k, None, "cf", b"", &plaintext)?;
+    assert_eq!(open(&k, None, "cf", b"", &sealed)?, plaintext);
     Ok(())
 }
 
@@ -91,7 +91,7 @@ fn seal_round_trips_empty_record_key_and_binary_data() -> TestResult {
 fn sealed_value_hides_plaintext_and_has_fixed_overhead() -> TestResult {
     let k = key(KEY_A);
     let plaintext = b"a very recognisable plaintext value";
-    let sealed = seal(&k, "cf", b"key", plaintext)?;
+    let sealed = seal(&k, None, "cf", b"key", plaintext)?;
     const {
         assert!(
             SEAL_OVERHEAD >= NONCE_LEN + TAG_LEN,
@@ -103,21 +103,21 @@ fn sealed_value_hides_plaintext_and_has_fixed_overhead() -> TestResult {
         !sealed.windows(plaintext.len()).any(|w| w == plaintext),
         "the plaintext must not appear in the sealed value"
     );
-    assert_eq!(seal(&k, "cf", b"key", b"")?.len(), SEAL_OVERHEAD);
+    assert_eq!(seal(&k, None, "cf", b"key", b"")?.len(), SEAL_OVERHEAD);
     Ok(())
 }
 
 #[test]
 fn nonce_is_random_per_value() -> TestResult {
     let k = key(KEY_A);
-    let a = seal(&k, "cf", b"key", b"same")?;
-    let b = seal(&k, "cf", b"key", b"same")?;
+    let a = seal(&k, None, "cf", b"key", b"same")?;
+    let b = seal(&k, None, "cf", b"key", b"same")?;
     assert_ne!(a, b, "sealing twice must give different outputs");
     // The 24-byte nonce prefix differs too (after any header, so compare
     // whole non-tag bodies is not possible; compare the nonce region)
     let mut seen = std::collections::HashSet::new();
     for _ in 0..64 {
-        let sealed = seal(&k, "cf", b"key", b"same")?;
+        let sealed = seal(&k, None, "cf", b"key", b"same")?;
         assert!(seen.insert(sealed), "sealed values must never repeat");
     }
     Ok(())
@@ -125,21 +125,27 @@ fn nonce_is_random_per_value() -> TestResult {
 
 #[test]
 fn wrong_key_is_corruption() -> TestResult {
-    let sealed = seal(&key(KEY_A), "cf", b"key", b"secret")?;
-    assert!(is_corruption(&open(&key(KEY_B), "cf", b"key", &sealed)));
+    let sealed = seal(&key(KEY_A), None, "cf", b"key", b"secret")?;
+    assert!(is_corruption(&open(
+        &key(KEY_B),
+        None,
+        "cf",
+        b"key",
+        &sealed
+    )));
     Ok(())
 }
 
 #[test]
 fn any_flipped_bit_is_corruption() -> TestResult {
     let k = key(KEY_A);
-    let sealed = seal(&k, "cf", b"key", b"secret value")?;
+    let sealed = seal(&k, None, "cf", b"key", b"secret value")?;
     for index in 0..sealed.len() {
         for bit in [0x01, 0x80] {
             let mut tampered = sealed.clone();
             tampered[index] ^= bit;
             assert!(
-                is_corruption(&open(&k, "cf", b"key", &tampered)),
+                is_corruption(&open(&k, None, "cf", b"key", &tampered)),
                 "flipping bit {bit:#x} of byte {index} must be detected"
             );
         }
@@ -150,10 +156,10 @@ fn any_flipped_bit_is_corruption() -> TestResult {
 #[test]
 fn truncation_is_corruption() -> TestResult {
     let k = key(KEY_A);
-    let sealed = seal(&k, "cf", b"key", b"secret value")?;
+    let sealed = seal(&k, None, "cf", b"key", b"secret value")?;
     for len in 0..sealed.len() {
         assert!(
-            is_corruption(&open(&k, "cf", b"key", &sealed[..len])),
+            is_corruption(&open(&k, None, "cf", b"key", &sealed[..len])),
             "a value truncated to {len} bytes must be rejected"
         );
     }
@@ -163,9 +169,9 @@ fn truncation_is_corruption() -> TestResult {
 #[test]
 fn extension_is_corruption() -> TestResult {
     let k = key(KEY_A);
-    let mut sealed = seal(&k, "cf", b"key", b"secret value")?;
+    let mut sealed = seal(&k, None, "cf", b"key", b"secret value")?;
     sealed.push(0);
-    assert!(is_corruption(&open(&k, "cf", b"key", &sealed)));
+    assert!(is_corruption(&open(&k, None, "cf", b"key", &sealed)));
     Ok(())
 }
 
@@ -175,7 +181,7 @@ fn input_shorter_than_overhead_is_corruption_not_panic() {
     for len in 0..=SEAL_OVERHEAD.max(1) {
         let junk = vec![0_u8; len];
         assert!(
-            is_corruption(&open(&k, "cf", b"key", &junk)),
+            is_corruption(&open(&k, None, "cf", b"key", &junk)),
             "{len} zero bytes are not a sealed value"
         );
     }
@@ -184,21 +190,21 @@ fn input_shorter_than_overhead_is_corruption_not_panic() {
 #[test]
 fn value_swapped_to_another_record_key_is_corruption() -> TestResult {
     let k = key(KEY_A);
-    let sealed = seal(&k, "cf", b"key-1", b"secret")?;
-    assert!(is_corruption(&open(&k, "cf", b"key-2", &sealed)));
-    assert!(is_corruption(&open(&k, "cf", b"key-", &sealed)));
-    assert!(is_corruption(&open(&k, "cf", b"key-11", &sealed)));
-    assert!(is_corruption(&open(&k, "cf", b"", &sealed)));
+    let sealed = seal(&k, None, "cf", b"key-1", b"secret")?;
+    assert!(is_corruption(&open(&k, None, "cf", b"key-2", &sealed)));
+    assert!(is_corruption(&open(&k, None, "cf", b"key-", &sealed)));
+    assert!(is_corruption(&open(&k, None, "cf", b"key-11", &sealed)));
+    assert!(is_corruption(&open(&k, None, "cf", b"", &sealed)));
     Ok(())
 }
 
 #[test]
 fn value_swapped_to_another_column_family_is_corruption() -> TestResult {
     let k = key(KEY_A);
-    let sealed = seal(&k, "cf1", b"key", b"secret")?;
-    assert!(is_corruption(&open(&k, "cf2", b"key", &sealed)));
-    assert!(is_corruption(&open(&k, "cf", b"key", &sealed)));
-    assert!(is_corruption(&open(&k, "", b"key", &sealed)));
+    let sealed = seal(&k, None, "cf1", b"key", b"secret")?;
+    assert!(is_corruption(&open(&k, None, "cf2", b"key", &sealed)));
+    assert!(is_corruption(&open(&k, None, "cf", b"key", &sealed)));
+    assert!(is_corruption(&open(&k, None, "", b"key", &sealed)));
     Ok(())
 }
 
@@ -206,22 +212,22 @@ fn value_swapped_to_another_column_family_is_corruption() -> TestResult {
 fn associated_data_is_unambiguous() -> TestResult {
     // cf="ab", key="c" must not equal cf="a", key="bc"
     let k = key(KEY_A);
-    let sealed = seal(&k, "ab", b"c", b"secret")?;
-    assert!(is_corruption(&open(&k, "a", b"bc", &sealed)));
-    let sealed = seal(&k, "a", b"bc", b"secret")?;
-    assert!(is_corruption(&open(&k, "ab", b"c", &sealed)));
+    let sealed = seal(&k, None, "ab", b"c", b"secret")?;
+    assert!(is_corruption(&open(&k, None, "a", b"bc", &sealed)));
+    let sealed = seal(&k, None, "a", b"bc", b"secret")?;
+    assert!(is_corruption(&open(&k, None, "ab", b"c", &sealed)));
     Ok(())
 }
 
 #[test]
 fn two_values_of_the_same_record_are_not_interchangeable_across_keys() -> TestResult {
     let k = key(KEY_A);
-    let one = seal(&k, "cf", b"k1", b"one")?;
-    let two = seal(&k, "cf", b"k2", b"two")?;
-    assert_eq!(open(&k, "cf", b"k1", &one)?, b"one");
-    assert_eq!(open(&k, "cf", b"k2", &two)?, b"two");
-    assert!(is_corruption(&open(&k, "cf", b"k1", &two)));
-    assert!(is_corruption(&open(&k, "cf", b"k2", &one)));
+    let one = seal(&k, None, "cf", b"k1", b"one")?;
+    let two = seal(&k, None, "cf", b"k2", b"two")?;
+    assert_eq!(open(&k, None, "cf", b"k1", &one)?, b"one");
+    assert_eq!(open(&k, None, "cf", b"k2", &two)?, b"two");
+    assert!(is_corruption(&open(&k, None, "cf", b"k1", &two)));
+    assert!(is_corruption(&open(&k, None, "cf", b"k2", &one)));
     Ok(())
 }
 

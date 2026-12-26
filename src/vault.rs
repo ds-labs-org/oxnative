@@ -1,13 +1,17 @@
 //! Encrypted-at-rest column families (feature `vault`).
 
-use crate::{KvError, META_KEYSPACE, VAULT_CHECK_KEY};
+use crate::{KvError, META_KEYSPACE, STORE_ID_KEY, VAULT_CHECK_KEY};
+use chacha20poly1305::aead::rand_core::RngCore;
 use chacha20poly1305::aead::{Aead, KeyInit, OsRng, Payload};
 use chacha20poly1305::{AeadCore, Key, XChaCha20Poly1305, XNonce};
 use std::fmt;
 use std::sync::Arc;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-const FORMAT_VERSION: u8 = 1;
+/// Sealed values of databases without a store id, created before it existed.
+const UNBOUND_VERSION: u8 = 1;
+/// Sealed values bound to the store id of their database.
+const BOUND_VERSION: u8 = 2;
 /// Identifies the key that sealed a value. Always 0 for now, reserved so that
 /// key rotation can be added without changing the sealed format.
 const KEY_ID: u8 = 0;
@@ -18,6 +22,28 @@ const TAG_LEN: usize = 16;
 /// Bytes added to a plaintext value by [`seal`]: header (format version and
 /// key id), nonce and authentication tag.
 pub(crate) const SEAL_OVERHEAD: usize = HEADER_LEN + NONCE_LEN + TAG_LEN;
+
+/// Random identifier of a database. It is part of what every sealed value is
+/// authenticated with, so a value only opens in the database it was written in.
+pub(crate) type StoreId = [u8; 16];
+
+pub(crate) fn new_store_id() -> StoreId {
+    let mut id = StoreId::default();
+    OsRng.fill_bytes(&mut id);
+    id
+}
+
+/// The store id as found in the metadata.
+pub(crate) fn parse_store_id(stored: Option<&[u8]>) -> Result<Option<StoreId>, KvError> {
+    stored
+        .map(|id| {
+            StoreId::try_from(id).map_err(|_| {
+                let key = String::from_utf8_lossy(STORE_ID_KEY);
+                KvError::corruption(format!("the {key} record is damaged"))
+            })
+        })
+        .transpose()
+}
 
 /// A 32-byte encryption key, zeroized on drop.
 #[derive(Clone)]
@@ -83,11 +109,20 @@ pub struct VaultOptions {
 pub(crate) struct Seal {
     key: Arc<VaultKey>,
     column_family: &'static str,
+    store: Option<StoreId>,
 }
 
 impl Seal {
-    pub(crate) fn new(key: Arc<VaultKey>, column_family: &'static str) -> Self {
-        Self { key, column_family }
+    pub(crate) fn new(
+        key: Arc<VaultKey>,
+        column_family: &'static str,
+        store: Option<StoreId>,
+    ) -> Self {
+        Self {
+            key,
+            column_family,
+            store,
+        }
     }
 
     pub(crate) fn column_family(&self) -> &'static str {
@@ -95,11 +130,13 @@ impl Seal {
     }
 
     pub(crate) fn seal(&self, record_key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, KvError> {
-        seal(&self.key, self.column_family, record_key, plaintext)
+        let store = self.store.as_ref();
+        seal(&self.key, store, self.column_family, record_key, plaintext)
     }
 
     pub(crate) fn open(&self, record_key: &[u8], sealed: &[u8]) -> Result<Vec<u8>, KvError> {
-        open(&self.key, self.column_family, record_key, sealed)
+        let store = self.store.as_ref();
+        open(&self.key, store, self.column_family, record_key, sealed)
     }
 }
 
@@ -131,9 +168,14 @@ fn check_location(column_families: &[u8]) -> Vec<u8> {
 /// Builds the value stored to recognize the key at the next open: a sealed
 /// constant, bound to its location and to the encoded vault column family set,
 /// so it differs on every database.
-pub(crate) fn new_check(key: &VaultKey, column_families: &[u8]) -> Result<Vec<u8>, KvError> {
+pub(crate) fn new_check(
+    key: &VaultKey,
+    store: Option<&StoreId>,
+    column_families: &[u8],
+) -> Result<Vec<u8>, KvError> {
     seal(
         key,
+        store,
         META_KEYSPACE,
         &check_location(column_families),
         CHECK_PLAINTEXT,
@@ -143,10 +185,12 @@ pub(crate) fn new_check(key: &VaultKey, column_families: &[u8]) -> Result<Vec<u8
 /// Checks `key` against a stored key check for the stored column family set.
 pub(crate) fn verify_check(
     key: &VaultKey,
+    store: Option<&StoreId>,
     column_families: &[u8],
     stored: &[u8],
 ) -> Result<(), KvError> {
-    match open(key, META_KEYSPACE, &check_location(column_families), stored) {
+    let location = check_location(column_families);
+    match open(key, store, META_KEYSPACE, &location, stored) {
         Ok(plaintext) if plaintext == CHECK_PLAINTEXT => Ok(()),
         _ => Err(KvError::other(
             "wrong vault key, or the vault key check is damaged",
@@ -154,10 +198,12 @@ pub(crate) fn verify_check(
     }
 }
 
-/// Associated data binding a value to its column family and record key. The
-/// column family length prefix keeps the encoding unambiguous.
+/// Associated data binding a value to its database, column family and record
+/// key. The header says whether there is a store id, which has a fixed length,
+/// and the column family length prefix keeps the encoding unambiguous.
 fn associated_data(
     header: [u8; HEADER_LEN],
+    store: Option<&StoreId>,
     column_family: &str,
     record_key: &[u8],
 ) -> Result<Vec<u8>, KvError> {
@@ -165,22 +211,36 @@ fn associated_data(
         .map_err(|_| KvError::other("column family name too long"))?;
     let mut aad = Vec::with_capacity(HEADER_LEN + 8 + column_family.len() + record_key.len());
     aad.extend_from_slice(&header);
+    if let Some(store) = store {
+        aad.extend_from_slice(store);
+    }
     aad.extend_from_slice(&cf_len.to_le_bytes());
     aad.extend_from_slice(column_family.as_bytes());
     aad.extend_from_slice(record_key);
     Ok(aad)
 }
 
+/// Format version and key id at the start of the values of a database.
+fn header(store: Option<&StoreId>) -> [u8; HEADER_LEN] {
+    let version = if store.is_some() {
+        BOUND_VERSION
+    } else {
+        UNBOUND_VERSION
+    };
+    [version, KEY_ID]
+}
+
 /// Encrypts `plaintext` as `header || nonce || ciphertext || tag` with a fresh
 /// random nonce.
 pub(crate) fn seal(
     key: &VaultKey,
+    store: Option<&StoreId>,
     column_family: &str,
     record_key: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, KvError> {
-    let header = [FORMAT_VERSION, KEY_ID];
-    let aad = associated_data(header, column_family, record_key)?;
+    let header = header(store);
+    let aad = associated_data(header, store, column_family, record_key)?;
     let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_bytes()));
     let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
     let ciphertext = cipher
@@ -200,9 +260,10 @@ pub(crate) fn seal(
 }
 
 /// Decrypts a value produced by [`seal`]. Any failure (wrong key, tampering,
-/// wrong location, malformed input) is reported as corruption.
+/// wrong location or database, malformed input) is reported as corruption.
 pub(crate) fn open(
     key: &VaultKey,
+    store: Option<&StoreId>,
     column_family: &str,
     record_key: &[u8],
     sealed: &[u8],
@@ -212,12 +273,13 @@ pub(crate) fn open(
         return Err(corrupt());
     }
     let (header, rest) = sealed.split_at(HEADER_LEN);
-    let header = <[u8; HEADER_LEN]>::try_from(header).map_err(|_| corrupt())?;
-    if header != [FORMAT_VERSION, KEY_ID] {
+    let found = <[u8; HEADER_LEN]>::try_from(header).map_err(|_| corrupt())?;
+    let header = self::header(store);
+    if found != header {
         return Err(corrupt());
     }
     let (nonce, ciphertext) = rest.split_at(NONCE_LEN);
-    let aad = associated_data(header, column_family, record_key)?;
+    let aad = associated_data(header, store, column_family, record_key)?;
     let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_bytes()));
     cipher
         .decrypt(
@@ -238,5 +300,7 @@ mod fork_p0_tests;
 mod open_tests;
 #[cfg(test)]
 mod rw_tests;
+#[cfg(test)]
+mod store_id_tests;
 #[cfg(test)]
 mod tests;
