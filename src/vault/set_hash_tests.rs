@@ -8,7 +8,7 @@ use fjall::KeyspaceCreateOptions;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use xxhash_rust::xxh3::xxh3_128;
 
@@ -337,50 +337,61 @@ fn a_vault_without_a_store_id_cannot_be_authenticated() -> TestResult {
     Ok(())
 }
 
-/// Empties the bloom filters of the table files and fixes their checksums, which
-/// are not keyed: lookups then say no key is there, scans still return them.
-fn empty_filters(path: &Path) -> Result<usize, Box<dyn Error>> {
-    // Block header: magic (4), type (1, filters are 2), data checksum (16),
-    // two lengths (4 each), header checksum (4)
-    const HEADER: usize = 33;
-    // Filter data before its bits: magic (4), type, hash, m (8), k (8)
-    const FILTER_PREAMBLE: usize = 22;
+// Block types, and the layout of a block header: magic (4), type (1), data
+// checksum (16), two lengths (4 each), header checksum (4)
+const DATA_BLOCK: u8 = 0;
+const FILTER_BLOCK: u8 = 2;
+const HEADER: usize = 33;
+
+/// Rewrites every block of one type in a table file and fixes its checksums,
+/// which are not keyed.
+fn patch_blocks(
+    path: &Path,
+    block_type: u8,
+    edit: impl Fn(&mut [u8]),
+) -> Result<usize, Box<dyn Error>> {
     let mut patched = 0;
-    let mut pending = vec![path.to_path_buf()];
-    while let Some(path) = pending.pop() {
-        if path.is_dir() {
-            for entry in fs::read_dir(&path)? {
-                pending.push(entry?.path());
-            }
+    let mut file = fs::read(path)?;
+    for start in 0..file.len().saturating_sub(HEADER) {
+        let Some((header, rest)) = file
+            .get_mut(start..)
+            .and_then(|tail| tail.split_at_mut_checked(HEADER))
+        else {
+            continue;
+        };
+        let (checked, checksum) = header.split_at_mut(29);
+        if !checked.starts_with(b"LSM\x03")
+            || checked.get(4) != Some(&block_type)
+            || checksum != header_checksum(checked).as_slice()
+        {
             continue;
         }
-        if !path.parent().is_some_and(|dir| dir.ends_with("tables")) {
+        let length = u32::from_le_bytes(checked[21..25].try_into()?);
+        let Some(data) = rest.get_mut(..usize::try_from(length)?) else {
             continue;
-        }
-        let mut file = fs::read(&path)?;
-        for start in 0..file.len().saturating_sub(HEADER) {
-            let Some((header, rest)) = file
-                .get_mut(start..)
-                .and_then(|tail| tail.split_at_mut_checked(HEADER))
-            else {
-                continue;
-            };
-            let (checked, checksum) = header.split_at_mut(29);
-            if !checked.starts_with(b"LSM\x03\x02")
-                || checksum != header_checksum(checked).as_slice()
-            {
-                continue;
-            }
-            let length = u32::from_le_bytes(checked[21..25].try_into()?);
-            let Some(data) = rest.get_mut(..usize::try_from(length)?) else {
-                continue;
-            };
-            data[FILTER_PREAMBLE..].fill(0);
-            checked[5..21].copy_from_slice(&xxh3_128(data).to_le_bytes());
-            checksum.copy_from_slice(&header_checksum(checked));
-            patched += 1;
-        }
-        fs::write(&path, file)?;
+        };
+        edit(data);
+        checked[5..21].copy_from_slice(&xxh3_128(data).to_le_bytes());
+        checksum.copy_from_slice(&header_checksum(checked));
+        patched += 1;
+    }
+    fs::write(path, file)?;
+    Ok(patched)
+}
+
+/// Clears the bits of a bloom filter, which follow magic (4), type, hash, m (8)
+/// and k (8): lookups then say no key is there, scans still return them.
+fn empty_filter(data: &mut [u8]) {
+    if let Some(bits) = data.get_mut(22..) {
+        bits.fill(0);
+    }
+}
+
+/// Empties the filters of all the tables.
+fn empty_filters(path: &Path) -> Result<usize, Box<dyn Error>> {
+    let mut patched = 0;
+    for table in table_files(path)? {
+        patched += patch_blocks(&table, FILTER_BLOCK, empty_filter)?;
     }
     Ok(patched)
 }
@@ -409,6 +420,87 @@ fn a_key_hidden_from_lookups_is_detected() -> TestResult {
     );
     assert_eq!(db.snapshot().len(&index)?, 3, "a scan still sees the key");
     assert!(is_corruption(&verify(&db, "index")));
+    Ok(())
+}
+
+// --- A range or prefix read that disagrees with a full iteration ---
+
+fn table_files(path: &Path) -> Result<BTreeSet<PathBuf>, Box<dyn Error>> {
+    let mut found = BTreeSet::new();
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+        } else if path.parent().is_some_and(|dir| dir.ends_with("tables")) {
+            found.insert(path);
+        }
+    }
+    Ok(found)
+}
+
+fn scanned(mut iter: crate::Iter<'_>) -> Result<Vec<Vec<u8>>, KvError> {
+    let mut keys = Vec::new();
+    while let Some(key) = iter.key() {
+        keys.push(key.to_vec());
+        iter.next();
+    }
+    iter.status()?;
+    Ok(keys)
+}
+
+/// Adds a table of deletion markers stored out of order, with an empty filter:
+/// a full iteration and lookups still return `k2`, a prefix scan does not.
+fn hide_from_prefix_scans(path: &Path) -> TestResult {
+    populated(path)?;
+    insert(&open(path)?, "index", &[b"k1", b"k2", b"k3"])?;
+    raw(path, "index", fjall::Keyspace::rotate_memtable_and_wait)?;
+    let fjall_dir = path.join("fjall");
+    let before = table_files(&fjall_dir)?;
+    // One restart interval of markers for absent keys, then "k2" in the next
+    raw(path, "index", |cf| {
+        cf.remove("d99")?;
+        for i in 0..16 {
+            cf.remove(format!("e{i:02}"))?;
+        }
+        cf.remove("k2")?;
+        cf.rotate_memtable_and_wait()
+    })?;
+    let after = table_files(&fjall_dir)?;
+    let added = after.difference(&before).collect::<Vec<_>>();
+    let [table] = added.as_slice() else {
+        return Err(format!("expected one new table, got {added:?}").into());
+    };
+    // The first key now sorts after all the others
+    let renamed = patch_blocks(table, DATA_BLOCK, |data| {
+        if let Some(at) = data.windows(3).position(|w| w == b"d99")
+            && let Some(byte) = data.get_mut(at)
+        {
+            *byte = b'z';
+        }
+    })?;
+    let emptied = patch_blocks(table, FILTER_BLOCK, empty_filter)?;
+    assert!(renamed > 0 && emptied > 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "fails: verify() does not detect it yet"]
+fn a_key_hidden_from_prefix_scans_is_detected() -> TestResult {
+    let dir = TempDir::new()?;
+    hide_from_prefix_scans(dir.path())?;
+    let db = open(dir.path())?;
+    let index = db.column_family("index")?;
+    let reader = db.snapshot();
+    assert!(reader.contains_key(&index, b"k2")?);
+    assert!(scanned(reader.iter(&index))?.contains(&b"k2".to_vec()));
+    assert_eq!(
+        scanned(reader.scan_prefix(&index, b"k"))?,
+        [b"k1".to_vec(), b"k3".to_vec()],
+        "the tampering has an effect"
+    );
+    assert!(is_corruption(&reader.verify(&index)));
     Ok(())
 }
 
