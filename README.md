@@ -282,6 +282,10 @@ that accepts it. Its bulk loader must create the `id2str` files with
   one thread, whereas RocksDB only links the files it is given.
 - All commits go through one lock, and new snapshots and latest-state reads wait
   while a commit is applied.
+- Column families created before #30 was fixed keep fjall's default: one filter
+  and one index per table above the fourth level. After a large bulk load, point
+  reads in them are slow (hundreds of microseconds instead of a few) until
+  `Db::compact`. Column families created since split both at every level.
 - On-disk size, for 500,000 triples (28 MB of N-Triples): about 34 MB after a
   bulk load, against 28 MB with RocksDB. fjall's journal file is preallocated to
   64 MiB, so tools reporting apparent sizes (`ls -l`, `du --apparent-size`)

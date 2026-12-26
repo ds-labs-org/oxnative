@@ -12,7 +12,7 @@ pub use crate::error::KvError;
 use crate::overlay::{Cursor, Overlay};
 #[cfg(feature = "vault")]
 pub use crate::vault::{VaultKey, VaultOptions};
-use fjall::config::CompressionPolicy;
+use fjall::config::{CompressionPolicy, PartitioningPolicy};
 use fjall::{CompressionType, KeyspaceCreateOptions, PersistMode, Readable, Slice};
 use std::borrow::{Borrow, Cow};
 use std::collections::BTreeMap;
@@ -902,9 +902,16 @@ impl DbInner {
 /// level 1 and stay there until compacted: with that default a freshly loaded
 /// database is about twice as large. Like Oxigraph's RocksDB settings, all
 /// levels use LZ4 (no measurable read or write slowdown in our measurements).
+///
+/// Filters and indexes are split into blocks at every level. fjall does so only
+/// from the fourth level down: a large table above it, such as a bulk-loaded
+/// one, has a single filter too big to stay in the block cache, so every point
+/// read loads it again, hundreds of times slower (#30).
 fn keyspace_options() -> KeyspaceCreateOptions {
     KeyspaceCreateOptions::default()
         .data_block_compression_policy(CompressionPolicy::all(CompressionType::Lz4))
+        .filter_block_partitioning_policy(PartitioningPolicy::all(true))
+        .index_block_partitioning_policy(PartitioningPolicy::all(true))
 }
 
 /// Creates the database directory, or checks that an existing one belongs to
