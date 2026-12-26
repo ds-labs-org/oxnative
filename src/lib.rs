@@ -566,8 +566,14 @@ impl DbInner {
             None => None,
         };
         #[cfg(feature = "vault")]
-        let set_hashes = match (vault, &vault_key, store) {
-            (Some(v), Some(key), Some(store)) if !v.authenticated_column_families.is_empty() => {
+        let set_hashes = match vault {
+            Some(v) if !v.authenticated_column_families.is_empty() => {
+                // Never go on without the protection that was asked for
+                let (Some(key), Some(store)) = (&vault_key, store) else {
+                    return Err(KvError::corruption(
+                        "authenticated column families need a vault bound to a store id",
+                    ));
+                };
                 let mut names = v.authenticated_column_families.clone();
                 names.sort_unstable();
                 names.dedup();
@@ -1672,8 +1678,15 @@ impl<'a> Reader<'a> {
     }
 
     /// Fails if keys of an authenticated column family were added or removed
-    /// other than through this crate. It reads the whole column family. In a
-    /// transaction, it checks the committed state, not the pending writes.
+    /// other than through this crate, or if a key a full iteration returns is
+    /// not found by a lookup. It reads the whole column family. In a
+    /// transaction, it checks the state the transaction started from, not the
+    /// pending writes.
+    ///
+    /// It does not check that prefix or range scans agree with a full
+    /// iteration. The result is about the database the files hold now: compare
+    /// [`Db::store_id`] with a copy kept elsewhere, or a deleted database that
+    /// was created again passes.
     #[cfg(feature = "vault")]
     pub fn verify(&self, column_family: &ColumnFamily) -> Result<(), KvError> {
         let Some((set_hashes, position)) = &column_family.authenticated else {
@@ -1685,9 +1698,16 @@ impl<'a> Reader<'a> {
         };
         let stored = snapshot.get(set_hashes.meta(), SET_HASH_KEY)?;
         let mut record = set_hashes.read(stored.as_deref())?;
-        let keys = snapshot
-            .iter(&column_family.keyspace)
-            .map(|entry| Ok(entry.key()?));
+        let keys = snapshot.iter(&column_family.keyspace).map(|entry| {
+            let key = entry.key()?;
+            // A lookup goes through filters and indexes that a scan does not
+            if !snapshot.contains_key(&column_family.keyspace, &key)? {
+                return Err(KvError::corruption(
+                    "a key returned by a scan is not found by a lookup",
+                ));
+            }
+            Ok(key)
+        });
         set_hashes.check(&mut record, *position, keys)
     }
 

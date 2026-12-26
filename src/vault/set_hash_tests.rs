@@ -10,6 +10,7 @@ use std::error::Error;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
+use xxhash_rust::xxh3::xxh3_128;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -333,6 +334,81 @@ fn a_vault_without_a_store_id_cannot_be_authenticated() -> TestResult {
     )?;
     raw(dir.path(), META_KEYSPACE, |m| m.remove(b"store_id"))?;
     assert!(open(dir.path()).is_err());
+    Ok(())
+}
+
+/// Empties the bloom filters of the table files and fixes their checksums, which
+/// are not keyed: lookups then say no key is there, scans still return them.
+fn empty_filters(path: &Path) -> Result<usize, Box<dyn Error>> {
+    // Block header: magic (4), type (1, filters are 2), data checksum (16),
+    // two lengths (4 each), header checksum (4)
+    const HEADER: usize = 33;
+    // Filter data before its bits: magic (4), type, hash, m (8), k (8)
+    const FILTER_PREAMBLE: usize = 22;
+    let mut patched = 0;
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+            continue;
+        }
+        if !path.parent().is_some_and(|dir| dir.ends_with("tables")) {
+            continue;
+        }
+        let mut file = fs::read(&path)?;
+        for start in 0..file.len().saturating_sub(HEADER) {
+            let Some((header, rest)) = file
+                .get_mut(start..)
+                .and_then(|tail| tail.split_at_mut_checked(HEADER))
+            else {
+                continue;
+            };
+            let (checked, checksum) = header.split_at_mut(29);
+            if !checked.starts_with(b"LSM\x03\x02")
+                || checksum != header_checksum(checked).as_slice()
+            {
+                continue;
+            }
+            let length = u32::from_le_bytes(checked[21..25].try_into()?);
+            let Some(data) = rest.get_mut(..usize::try_from(length)?) else {
+                continue;
+            };
+            data[FILTER_PREAMBLE..].fill(0);
+            checked[5..21].copy_from_slice(&xxh3_128(data).to_le_bytes());
+            checksum.copy_from_slice(&header_checksum(checked));
+            patched += 1;
+        }
+        fs::write(&path, file)?;
+    }
+    Ok(patched)
+}
+
+fn header_checksum(header: &[u8]) -> [u8; 4] {
+    let mut checksum = [0; 4];
+    checksum.copy_from_slice(&xxh3_128(header).to_le_bytes()[..4]);
+    checksum
+}
+
+#[test]
+fn a_key_hidden_from_lookups_is_detected() -> TestResult {
+    let dir = TempDir::new()?;
+    populated(dir.path())?;
+    raw(
+        dir.path(),
+        "index",
+        fjall::Keyspace::rotate_memtable_and_wait,
+    )?;
+    assert!(empty_filters(&dir.path().join("fjall"))? > 0);
+    let db = open(dir.path())?;
+    let index = db.column_family("index")?;
+    assert!(
+        !db.contains_key(&index, b"a")?,
+        "the tampering has an effect"
+    );
+    assert_eq!(db.snapshot().len(&index)?, 3, "a scan still sees the key");
+    assert!(is_corruption(&verify(&db, "index")));
     Ok(())
 }
 

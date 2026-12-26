@@ -150,7 +150,10 @@ Not protected:
   `Db::is_bound_to_store` tells them apart.
 - **Removed or added keys** are only detected in authenticated column families,
   and only when `Reader::verify` is called (see below): reads do not check.
-  Restoring an older copy of the whole database is still accepted.
+  Older states are still accepted: a copy of the whole database, or an older set
+  hash put back with the keys added since removed, leaving newer data elsewhere.
+  Deleting the database, so that an empty one is created, also passes: compare
+  `Db::store_id` with a copy kept elsewhere before trusting `verify`.
 - Key management: this crate takes the 32 bytes and nothing else. Where the key
   is stored, how it is derived and who may read it is the caller's business.
 
@@ -195,7 +198,10 @@ not, whose set of keys is authenticated: for each, `oxnative` keeps the number
 of keys and the XOR of a keyed hash of every key, under a random key of its own,
 sealed, and updated in the same batch as the write. `Reader::verify` reads the
 whole column family and fails if a key was added or removed other than through
-this crate, including removals that fjall or a damaged file would hide.
+this crate, such as entries fjall drops from a damaged journal. It also looks up
+every key it scans, because a tampered table filter can hide a key from
+lookups while scans still return it. It does not check that prefix or range
+scans agree with a full iteration.
 
 - Keys only: values are not covered. Vault values have their own tags.
 - The set is chosen when the database is created and cannot change. It needs a
@@ -261,6 +267,12 @@ column families (and `insert_stt_files` refuses such files for them).
   which tells a wrong key from a right one without reading user data, and
   `vault_cfs`, the sorted set of vault column families the check is bound to. An
   open whose set differs is refused.
+- With authenticated column families, `_oxnative_meta` also holds
+  `vault_auth_cfs`, their sorted set, which the key check then covers too;
+  `set_key`, a sealed random MAC key; and `set_hash`, the sealed list, in the
+  order of the names, of `count as u64 LE || XOR of
+  HMAC-SHA256("oxnative-set-v1\0" || name length (1 byte) || name || key)`.
+  A build without this feature cannot open such a database: the key check fails.
 - Bulk-load files of a vault column family carry sealed values and the column
   family name.
 

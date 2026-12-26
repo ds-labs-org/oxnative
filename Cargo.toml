@@ -13,6 +13,8 @@ rust-version = "1.90"
 publish = false
 
 [dev-dependencies]
+# To rewrite the checksums of a tampered table in a test
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 tempfile = "3.1"
 
 [features]
