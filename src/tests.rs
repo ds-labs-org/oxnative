@@ -662,3 +662,18 @@ fn latest_reads_never_see_part_of_a_commit() -> TestResult {
         }
     })
 }
+
+/// Point reads in a large table that was never compacted are only fast if its
+/// filter and index are split into blocks (#30). fjall stores the options with
+/// the keyspace, so they must survive a reopen.
+#[test]
+fn filters_and_indexes_are_partitioned_at_every_level() -> TestResult {
+    let dir = TempDir::new()?;
+    drop(open(dir.path())?);
+    let db = open(dir.path())?;
+    let config = &db.column_family("a")?.keyspace.config;
+    let everywhere = PartitioningPolicy::all(true);
+    assert_eq!(everywhere, config.filter_block_partitioning_policy);
+    assert_eq!(everywhere, config.index_block_partitioning_policy);
+    Ok(())
+}
