@@ -37,6 +37,10 @@ const MARKER_VAULT_FIRST_LINE: &str = "oxnative 2";
 const MARKER_VAULT_LINE: &str = "vault 1";
 /// Prefix of every marker line that describes the vault format.
 const MARKER_VAULT_PREFIX: &str = "vault ";
+/// File recording that the creation of a vault finished, kept outside the
+/// journal: fjall cuts a damaged journal, and without this record a vault that
+/// lost its key check looks like one whose creation was interrupted.
+const VAULT_CREATED_FILE: &str = "VAULT_CREATED";
 /// Subdirectory holding the fjall database.
 const FJALL_DIR: &str = "fjall";
 /// Subdirectory holding bulk-load files until they are ingested.
@@ -164,7 +168,7 @@ impl Db {
             builder = builder.max_cached_files(Some(max_open_files));
         }
         let db = builder.open()?;
-        verify_vault_state(&db, vault, created, true)?;
+        verify_vault_state(&db, path, vault, created, true)?;
         let inner = DbInner::new(db, column_families, vault, path, true, None)?;
         inner.recover_bulk_load(&path.join(BULK_DIR))?;
         inner.remove_orphan_pending_files();
@@ -241,7 +245,7 @@ impl Db {
         let copy = PrivateCopy::create(&source, path)?;
         let scratch = copy.path().to_path_buf();
         let db = fjall::Database::builder(copy.path()).open()?;
-        verify_vault_state(&db, vault, false, false)?;
+        verify_vault_state(&db, path, vault, false, false)?;
         let inner = DbInner::new(db, column_families, vault, path, false, Some(copy))?;
         // A load interrupted by a crash is completed in the private copy, so
         // that it is never seen in part
@@ -861,7 +865,8 @@ impl DbInner {
         // the vault marker and key check so that it opens like the source.
         let check = self.meta.get(VAULT_CHECK_KEY)?;
         let vault_cfs = self.meta.get(VAULT_CFS_KEY)?;
-        write_marker(target, check.is_some())?;
+        let is_vault = check.is_some();
+        write_marker(target, is_vault)?;
         #[expect(clippy::create_dir, reason = "the target was just created")]
         fs::create_dir(target.join(BULK_DIR))?;
         let target_db = fjall::Database::builder(target.join(FJALL_DIR)).open()?;
@@ -883,6 +888,9 @@ impl DbInner {
             ingestion.finish()?;
         }
         target_db.persist(PersistMode::SyncAll)?;
+        if is_vault {
+            record_vault_created(target)?;
+        }
         Ok(())
     }
 }
@@ -1020,14 +1028,23 @@ fn write_marker(path: &Path, vault: bool) -> Result<(), KvError> {
     Ok(())
 }
 
+/// Records that the vault in `root` has its key check. Call it only once the
+/// check is synced.
+fn record_vault_created(root: &Path) -> Result<(), KvError> {
+    // Its presence alone is the record, so a crash cannot leave it half written
+    fs::File::create(root.join(VAULT_CREATED_FILE))?.sync_all()?;
+    sync_directory(root)
+}
+
 /// Fails closed unless the stored key check agrees with how the database is
 /// opened. A new vaulted database gets its key check here, before any data.
 #[cfg_attr(
     not(feature = "vault"),
-    expect(unused_variables, reason = "only new vaulted databases need it")
+    expect(unused_variables, reason = "only vaulted databases need it")
 )]
 fn verify_vault_state(
     db: &fjall::Database,
+    root: &Path,
     vault: Option<&VaultOptions>,
     created: bool,
     writable: bool,
@@ -1053,6 +1070,11 @@ fn verify_vault_state(
                     .ok_or_else(|| KvError::corruption("the vault column family set is missing"))?;
                 vault::verify_check(&vault.key, &recorded, &stored)?;
                 if *recorded == *wanted {
+                    // Vaults created before this record get it now
+                    if writable && !root.join(VAULT_CREATED_FILE).exists() {
+                        db.persist(PersistMode::SyncAll)?;
+                        record_vault_created(root)?;
+                    }
                     Ok(())
                 } else {
                     Err(KvError::other(
@@ -1061,6 +1083,11 @@ fn verify_vault_state(
                     ))
                 }
             }
+            None if root.join(VAULT_CREATED_FILE).exists() => Err(KvError::corruption(format!(
+                "the key check of the vault in {} is gone although its creation had finished: \
+                 the database is damaged, restore it from a backup",
+                root.display()
+            ))),
             // First creation, possibly interrupted: complete or reset it. Both
             // keys go in one batch, so a crash leaves all or none of them.
             None if writable && (created || is_empty_database(db, &meta)?) => {
@@ -1072,7 +1099,8 @@ fn verify_vault_state(
                     vault::new_check(&vault.key, &wanted)?,
                 );
                 batch.commit()?;
-                Ok(db.persist(PersistMode::SyncAll)?)
+                db.persist(PersistMode::SyncAll)?;
+                record_vault_created(root)
             }
             None => Err(KvError::corruption("the vault key check is missing")),
         }

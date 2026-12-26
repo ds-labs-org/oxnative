@@ -523,8 +523,9 @@ fn vault_marker_stays_after_reopen_and_still_rejected_by_old_check() -> TestResu
 // --- first creation: atomicity and validation order (#13) ---
 
 /// Leaves only `vault_cfs` in the metadata, as a crash between the two
-/// first-creation inserts would.
+/// first-creation inserts would: the creation is not recorded as finished.
 fn leave_only_vault_cfs(path: &Path) -> TestResult {
+    fs::remove_file(path.join(CREATED_PATH))?;
     rewrite_meta(path, |meta, key, _| {
         if key == b"vault_check" {
             meta.remove(key)?;
@@ -648,5 +649,95 @@ fn open_read_write_with_vault_creates_and_reopens_a_vaulted_db() -> TestResult {
         "a wrong key must fail closed"
     );
     assert!(open_plain(dir.path()).is_err(), "no key on a vaulted db");
+    Ok(())
+}
+
+// --- a finished creation is recorded outside the journal (#33) ---
+
+const CREATED_PATH: &str = "VAULT_CREATED";
+
+/// A vault small enough to live in its journal only, then closed.
+fn create_small_vault(path: &Path) -> TestResult {
+    let db = open_vault(path, KEY_A)?;
+    let secret = db.column_family("secret")?;
+    let mut transaction = db.start_transaction()?;
+    transaction.insert(&secret, b"identity", b"value");
+    transaction.commit()?;
+    db.flush()?;
+    Ok(())
+}
+
+/// Flips one bit of the first byte of every journal, so that fjall cuts the
+/// journals there.
+fn damage_journals(path: &Path) -> TestResult {
+    let mut damaged = 0;
+    for entry in fs::read_dir(path.join("fjall"))? {
+        let file = entry?.path();
+        if file.extension().is_some_and(|e| e == "jnl") {
+            let mut bytes = fs::read(&file)?;
+            if let Some(first) = bytes.first_mut() {
+                *first ^= 1;
+                damaged += 1;
+            }
+            fs::write(&file, bytes)?;
+        }
+    }
+    assert!(damaged > 0, "there is a journal to damage");
+    Ok(())
+}
+
+#[test]
+fn a_damaged_journal_does_not_give_a_new_empty_vault() -> TestResult {
+    let dir = TempDir::new()?;
+    create_small_vault(dir.path())?;
+    damage_journals(dir.path())?;
+    let read_only = Db::open_read_only_with_vault(dir.path(), definitions(), vault_options(KEY_A));
+    assert!(read_only.is_err(), "read-only open");
+    // fjall cuts the journal when it opens it: the refusal must hold afterwards
+    for attempt in 1..=2 {
+        assert!(open_vault(dir.path(), KEY_A).is_err(), "attempt {attempt}");
+    }
+    assert!(
+        open_vault(dir.path(), KEY_B).is_err(),
+        "nor with another key"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_vault_created_before_the_record_gets_it_at_its_next_open() -> TestResult {
+    let dir = TempDir::new()?;
+    create_small_vault(dir.path())?;
+    fs::remove_file(dir.path().join(CREATED_PATH))?;
+    // A read-only handle does not write to the database
+    drop(Db::open_read_only_with_vault(
+        dir.path(),
+        definitions(),
+        vault_options(KEY_A),
+    )?);
+    assert!(!dir.path().join(CREATED_PATH).exists());
+    // Nor does a refused open
+    assert!(open_vault(dir.path(), KEY_B).is_err());
+    assert!(!dir.path().join(CREATED_PATH).exists());
+    drop(open_vault(dir.path(), KEY_A)?);
+    assert!(dir.path().join(CREATED_PATH).exists());
+    Ok(())
+}
+
+#[test]
+fn a_backup_of_a_vault_records_its_creation() -> TestResult {
+    let dir = TempDir::new()?;
+    let (source, target) = (dir.path().join("db"), dir.path().join("backup"));
+    create_small_vault(&source)?;
+    open_vault(&source, KEY_A)?.backup(&target)?;
+    assert!(target.join(CREATED_PATH).exists());
+    Ok(())
+}
+
+#[test]
+fn a_plain_database_has_no_vault_record() -> TestResult {
+    let dir = TempDir::new()?;
+    drop(open_plain(dir.path())?);
+    assert!(!dir.path().join(CREATED_PATH).exists());
     Ok(())
 }

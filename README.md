@@ -52,6 +52,7 @@ On-disk layout of a database directory:
 | Path       | Content                                                     |
 |------------|-------------------------------------------------------------|
 | `OXNATIVE` | Format marker, checked on every open.                       |
+| `VAULT_CREATED` | Vaults only: their creation finished.                |
 | `fjall/`   | The fjall database: one keyspace per column family, plus `_oxnative_meta`. |
 | `bulk/`    | Bulk-load files, until the loader deletes them, and the database's links to the files of a load in progress. |
 
@@ -156,6 +157,13 @@ Not protected:
   check stored in `_oxnative_meta`), a damaged value or a vault column family
   name that is not among the column families all return an error. Nothing is
   ever returned as garbage or as plaintext fallback.
+- A damaged journal is cut by fjall at the first entry it cannot read, without
+  an error. So once the key check is synced, the creation is recorded in the
+  `VAULT_CREATED` file, outside the journal: a vault with that file and no key
+  check is refused, not reset to an empty one (#33). Vaults created before get
+  the file at their next read-write open. This does not detect values lost from
+  the end of a damaged journal while the key check survives, and the journal is
+  already cut when the open is refused: restore from a backup.
 - Plain and vault column families coexist in one database.
 - A database is vaulted or plain for its whole life, decided at creation. A
   plain database is never converted, and a vaulted one cannot be opened
