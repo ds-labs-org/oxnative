@@ -16,7 +16,7 @@ const KEY_A: [u8; 32] = [0x11; 32];
 const KEY_B: [u8; 32] = [0x22; 32];
 const MARKER_PATH: &str = "OXNATIVE";
 const PLAIN_MARKER: &str = "oxnative 1\nengine fjall 3\n";
-const VAULT_MARKER: &str = "oxnative 2\nengine fjall 3\nvault 1\n";
+const VAULT_MARKER: &str = "oxnative 2\nengine fjall 3\nvault 2\n";
 /// Marker written by vaulted databases before #11; they must keep opening.
 const LEGACY_VAULT_MARKER: &str = "oxnative 1\nengine fjall 3\nvault 1\n";
 
@@ -488,8 +488,8 @@ fn vault_and_plain_markers_have_different_first_lines() -> TestResult {
         "a vaulted database must change the first marker line"
     );
     assert_eq!(
-        vault, "oxnative 2\nengine fjall 3\nvault 1\n",
-        "the rest of the vault marker is unchanged"
+        vault, "oxnative 2\nengine fjall 3\nvault 2\n",
+        "a new vault is bound to its store id"
     );
     Ok(())
 }
@@ -527,7 +527,8 @@ fn vault_marker_stays_after_reopen_and_still_rejected_by_old_check() -> TestResu
 fn leave_only_vault_cfs(path: &Path) -> TestResult {
     fs::remove_file(path.join(CREATED_PATH))?;
     rewrite_meta(path, |meta, key, _| {
-        if key == b"vault_check" {
+        // Builds old enough to leave this had no store id
+        if key == b"vault_check" || key == b"store_id" {
             meta.remove(key)?;
         }
         Ok(())

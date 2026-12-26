@@ -97,6 +97,12 @@ fn raw_set(path: &Path, cf: &str, key: &[u8], value: &[u8]) -> TestResult {
     Ok(())
 }
 
+/// The store id of a database, which its sealed values are bound to.
+fn store_id(path: &Path) -> Result<Option<StoreId>, Box<dyn Error>> {
+    let stored = raw_get(path, META_KEYSPACE, STORE_ID_KEY)?;
+    Ok(parse_store_id(stored.as_deref())?)
+}
+
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
@@ -260,7 +266,13 @@ fn backup_directory_and_raw_values_contain_no_plaintext() -> TestResult {
     let sealed = raw_get(&target, SECRET, b"k1")?.ok_or("missing k1 in backup")?;
     assert_eq!(sealed.len(), SECRET_VALUE.len() + SEAL_OVERHEAD);
     assert_eq!(
-        open(&VaultKey::new(KEY_A), SECRET, b"k1", &sealed)?,
+        open(
+            &VaultKey::new(KEY_A),
+            store_id(&target)?.as_ref(),
+            SECRET,
+            b"k1",
+            &sealed
+        )?,
         SECRET_VALUE,
         "backup values are sealed for their own column family and key"
     );
@@ -284,7 +296,8 @@ fn backup_carries_the_vault_marker_and_key_check() -> TestResult {
         .ok_or("the backup has no vault key check")?;
     let cfs = raw_get(&target, META_KEYSPACE, crate::VAULT_CFS_KEY)?
         .ok_or("the backup has no vault column family set")?;
-    verify_check(&VaultKey::new(KEY_A), &cfs, &check)?;
+    let store = store_id(&target)?;
+    verify_check(&VaultKey::new(KEY_A), store.as_ref(), &cfs, &check)?;
     Ok(())
 }
 
@@ -532,7 +545,13 @@ fn ingested_vault_values_are_sealed_on_disk_and_survive_compaction_and_reopen() 
     );
     let sealed = raw_get(dir.path(), SECRET, b"a")?.ok_or("missing a")?;
     assert_eq!(
-        open(&VaultKey::new(KEY_A), SECRET, b"a", &sealed)?,
+        open(
+            &VaultKey::new(KEY_A),
+            store_id(dir.path())?.as_ref(),
+            SECRET,
+            b"a",
+            &sealed
+        )?,
         SECRET_VALUE,
         "stored value is sealed for its CF and key"
     );

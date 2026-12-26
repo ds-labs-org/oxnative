@@ -66,7 +66,11 @@ mod tests {
     fn format_section_matches_the_marker_and_entry_points() {
         let format = section(README, "### On-disk format");
         let dedented = format.lines().map(str::trim).collect::<Vec<_>>().join("\n");
-        assert!(dedented.contains("oxnative 2\nengine fjall 3\nvault 1"));
+        assert!(dedented.contains("oxnative 2\nengine fjall 3\nvault 2"));
+        assert!(
+            format.contains("`vault 1`"),
+            "vaults without a store id still open"
+        );
         assert!(
             format.contains("oxnative 1"),
             "legacy first line still opens"

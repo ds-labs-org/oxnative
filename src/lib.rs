@@ -33,8 +33,12 @@ const MARKER_CONTENT: &str = "oxnative 1\nengine fjall 3\n";
 /// refuse to open them. Vaulted databases created with the earlier
 /// `oxnative 1` + `vault 1` marker still open, so they need no migration.
 const MARKER_VAULT_FIRST_LINE: &str = "oxnative 2";
-/// Marker line added to databases whose vault column families are encrypted.
+/// Marker line of vaulted databases without a store id, created before it
+/// existed.
 const MARKER_VAULT_LINE: &str = "vault 1";
+/// Marker line of vaulted databases whose sealed values are bound to their
+/// store id.
+const MARKER_BOUND_VAULT_LINE: &str = "vault 2";
 /// Prefix of every marker line that describes the vault format.
 const MARKER_VAULT_PREFIX: &str = "vault ";
 /// File recording that the creation of a vault finished, kept outside the
@@ -62,6 +66,22 @@ const VAULT_CHECK_KEY: &[u8] = b"vault_check";
 /// Key of the encoded vault column family set in [`META_KEYSPACE`]. Written
 /// with the key check, which it is bound to.
 const VAULT_CFS_KEY: &[u8] = b"vault_cfs";
+/// Key of the random identifier of a vaulted database in [`META_KEYSPACE`].
+/// Every sealed value is bound to it, the key check included.
+const STORE_ID_KEY: &[u8] = b"store_id";
+
+/// What the database directory says before the database is opened.
+#[derive(Clone, Copy)]
+#[cfg_attr(
+    not(feature = "vault"),
+    expect(dead_code, reason = "only vaulted databases need it")
+)]
+struct Root {
+    /// The database did not exist.
+    created: bool,
+    /// Its marker says that sealed values are bound to a store id.
+    bound: bool,
+}
 
 /// Without the `vault` feature no database can be opened as vaulted.
 #[cfg(not(feature = "vault"))]
@@ -111,6 +131,7 @@ enum BulkLoadStep {
 }
 
 struct DbInner {
+    bound_to_store: bool,
     db: fjall::Database,
     meta: fjall::Keyspace,
     column_families: Vec<(&'static str, ColumnFamily)>,
@@ -158,7 +179,7 @@ impl Db {
         vault: Option<&VaultOptions>,
     ) -> Result<Self, KvError> {
         check_vault_column_families(column_families, vault)?;
-        let created = prepare_root(path, vault.is_some())?;
+        let root = prepare_root(path, vault.is_some())?;
         let mut builder = fjall::Database::builder(path.join(FJALL_DIR));
         if let Some(max_open_files) = db_options
             .max_open_files
@@ -170,7 +191,7 @@ impl Db {
         let db = builder
             .open()
             .map_err(|e| explain_open_error(e, &path.join(FJALL_DIR)))?;
-        verify_vault_state(&db, path, vault, created, true)?;
+        verify_vault_state(&db, path, vault, root, true)?;
         let inner = DbInner::new(db, column_families, vault, path, true, None)?;
         inner.recover_bulk_load(&path.join(BULK_DIR))?;
         inner.remove_orphan_pending_files();
@@ -236,7 +257,10 @@ impl Db {
         column_families: &[ColumnFamilyDefinition],
         vault: Option<&VaultOptions>,
     ) -> Result<Self, KvError> {
-        check_marker(path, vault.is_some())?;
+        let root = Root {
+            created: false,
+            bound: check_marker(path, vault.is_some())?,
+        };
         let source = path.join(FJALL_DIR);
         if !source.is_dir() {
             return Err(KvError::corruption(format!(
@@ -249,7 +273,7 @@ impl Db {
         let db = fjall::Database::builder(copy.path())
             .open()
             .map_err(|e| explain_open_error(e, &source))?;
-        verify_vault_state(&db, path, vault, false, false)?;
+        verify_vault_state(&db, path, vault, root, false)?;
         let inner = DbInner::new(db, column_families, vault, path, false, Some(copy))?;
         // A load interrupted by a crash is completed in the private copy, so
         // that it is never seen in part
@@ -280,6 +304,14 @@ impl Db {
             .find(|(n, _)| *n == name)
             .map(|(_, cf)| cf.clone())
             .ok_or(KvError::MissingColumnFamily(name))
+    }
+
+    /// Whether the sealed values of this database only open in it (and its
+    /// backups). `false` for plain databases and for vaults created before the
+    /// store id.
+    #[must_use]
+    pub fn is_bound_to_store(&self) -> bool {
+        self.inner.bound_to_store
     }
 
     /// Returns a point-in-time view of the database.
@@ -501,6 +533,12 @@ impl DbInner {
         #[cfg(feature = "vault")]
         let vault_key = vault.map(|v| Arc::new(v.key.clone()));
         check_vault_column_families(definitions, vault)?;
+        // Authenticated by the key check, which was verified before
+        #[cfg(feature = "vault")]
+        let store = {
+            let meta = db.keyspace(META_KEYSPACE, KeyspaceCreateOptions::default)?;
+            vault::parse_store_id(meta.get(STORE_ID_KEY)?.as_deref())?
+        };
         let mut column_families = Vec::with_capacity(names.len());
         for (index, name) in names.into_iter().enumerate() {
             if name.is_empty() || name.len() > usize::from(u8::MAX) || name == META_KEYSPACE {
@@ -521,12 +559,14 @@ impl DbInner {
                     seal: vault
                         .zip(vault_key.as_ref())
                         .filter(|(v, _)| v.vault_column_families.contains(&name))
-                        .map(|(_, key)| vault::Seal::new(Arc::clone(key), name)),
+                        .map(|(_, key)| vault::Seal::new(Arc::clone(key), name, store)),
                 },
             ));
         }
         let meta = db.keyspace(META_KEYSPACE, KeyspaceCreateOptions::default)?;
+        let bound_to_store = meta.contains_key(STORE_ID_KEY)?;
         Ok(Self {
+            bound_to_store,
             db,
             meta,
             column_families,
@@ -870,13 +910,18 @@ impl DbInner {
         let check = self.meta.get(VAULT_CHECK_KEY)?;
         let vault_cfs = self.meta.get(VAULT_CFS_KEY)?;
         let is_vault = check.is_some();
-        write_marker(target, is_vault)?;
+        // Values are copied sealed, so the copy keeps the store id
+        let store_id = self.meta.get(STORE_ID_KEY)?;
+        write_marker(target, is_vault, store_id.is_some())?;
         #[expect(clippy::create_dir, reason = "the target was just created")]
         fs::create_dir(target.join(BULK_DIR))?;
         let target_db = fjall::Database::builder(target.join(FJALL_DIR)).open()?;
         if let Some(check) = check {
             let meta = target_db.keyspace(META_KEYSPACE, KeyspaceCreateOptions::default)?;
             meta.insert(VAULT_CHECK_KEY, check)?;
+            if let Some(store_id) = store_id {
+                meta.insert(STORE_ID_KEY, store_id)?;
+            }
             if let Some(vault_cfs) = vault_cfs {
                 meta.insert(VAULT_CFS_KEY, vault_cfs)?;
             }
@@ -956,18 +1001,18 @@ fn stray_table_files(directory: &Path) -> Vec<String> {
 }
 
 /// Creates the database directory, or checks that an existing one belongs to
-/// this engine. Returns whether the database is new.
-fn prepare_root(path: &Path, vault: bool) -> Result<bool, KvError> {
-    let created = if path.join(MARKER_FILE).exists() {
-        check_marker(path, vault)?;
-        false
+/// this engine.
+fn prepare_root(path: &Path, vault: bool) -> Result<Root, KvError> {
+    // New vaults are bound to a store id
+    let (created, bound) = if path.join(MARKER_FILE).exists() {
+        (false, check_marker(path, vault)?)
     } else if !path.exists() {
         fs::create_dir_all(path)?;
-        write_marker(path, vault)?;
-        true
+        write_marker(path, vault, vault)?;
+        (true, vault)
     } else if fs::read_dir(path)?.next().is_none() {
-        write_marker(path, vault)?;
-        true
+        write_marker(path, vault, vault)?;
+        (true, vault)
     } else {
         return Err(KvError::corruption(format!(
             "{} is not an oxnative database (no {MARKER_FILE} file). Databases written by \
@@ -976,12 +1021,13 @@ fn prepare_root(path: &Path, vault: bool) -> Result<bool, KvError> {
         )));
     };
     fs::create_dir_all(path.join(BULK_DIR))?;
-    Ok(created)
+    Ok(Root { created, bound })
 }
 
 /// Checks the marker file, including that the vault flag matches how the
-/// database is being opened.
-fn check_marker(path: &Path, vault: bool) -> Result<(), KvError> {
+/// database is being opened. Returns whether it says that sealed values are
+/// bound to a store id.
+fn check_marker(path: &Path, vault: bool) -> Result<bool, KvError> {
     let content = fs::read_to_string(path.join(MARKER_FILE)).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             KvError::corruption(format!(
@@ -1002,12 +1048,14 @@ fn check_marker(path: &Path, vault: bool) -> Result<(), KvError> {
         )));
     }
     let mut marked_vault = vault_first_line;
+    let mut bound = false;
     for line in content
         .lines()
         .filter(|l| l.starts_with(MARKER_VAULT_PREFIX))
     {
-        if line == MARKER_VAULT_LINE {
+        if line == MARKER_VAULT_LINE || line == MARKER_BOUND_VAULT_LINE {
             marked_vault = true;
+            bound |= line == MARKER_BOUND_VAULT_LINE;
         } else {
             return Err(KvError::corruption(format!(
                 "unsupported vault format in {}: {line:?}",
@@ -1025,7 +1073,7 @@ fn check_marker(path: &Path, vault: bool) -> Result<(), KvError> {
              one, as its plaintext values would stay on disk",
             path.display()
         ))),
-        _ => Ok(()),
+        _ => Ok(bound),
     }
 }
 
@@ -1062,13 +1110,18 @@ fn sync_directory(path: &Path) -> Result<(), KvError> {
     Ok(())
 }
 
-fn write_marker(path: &Path, vault: bool) -> Result<(), KvError> {
+fn write_marker(path: &Path, vault: bool, bound: bool) -> Result<(), KvError> {
     let mut file = fs::File::create_new(path.join(MARKER_FILE))?;
     if vault {
         let rest = MARKER_CONTENT.split_once('\n').map_or("", |(_, rest)| rest);
         writeln!(file, "{MARKER_VAULT_FIRST_LINE}")?;
         file.write_all(rest.as_bytes())?;
-        writeln!(file, "{MARKER_VAULT_LINE}")?;
+        let line = if bound {
+            MARKER_BOUND_VAULT_LINE
+        } else {
+            MARKER_VAULT_LINE
+        };
+        writeln!(file, "{line}")?;
     } else {
         file.write_all(MARKER_CONTENT.as_bytes())?;
     }
@@ -1094,11 +1147,13 @@ fn verify_vault_state(
     db: &fjall::Database,
     root: &Path,
     vault: Option<&VaultOptions>,
-    created: bool,
+    marker: Root,
     writable: bool,
 ) -> Result<(), KvError> {
     let meta = db.keyspace(META_KEYSPACE, KeyspaceCreateOptions::default)?;
     let stored = meta.get(VAULT_CHECK_KEY)?;
+    #[cfg(feature = "vault")]
+    let store = vault::parse_store_id(meta.get(STORE_ID_KEY)?.as_deref())?;
     let Some(vault) = vault else {
         return if stored.is_some() {
             Err(KvError::corruption(
@@ -1116,7 +1171,12 @@ fn verify_vault_state(
                 let recorded = meta
                     .get(VAULT_CFS_KEY)?
                     .ok_or_else(|| KvError::corruption("the vault column family set is missing"))?;
-                vault::verify_check(&vault.key, &recorded, &stored)?;
+                if store.is_some() != marker.bound {
+                    return Err(KvError::corruption(
+                        "the store id of the vault does not agree with its marker file",
+                    ));
+                }
+                vault::verify_check(&vault.key, store.as_ref(), &recorded, &stored)?;
                 if *recorded == *wanted {
                     // Vaults created before this record get it now
                     if writable && !root.join(VAULT_CREATED_FILE).exists() {
@@ -1138,13 +1198,17 @@ fn verify_vault_state(
             ))),
             // First creation, possibly interrupted: complete or reset it. Both
             // keys go in one batch, so a crash leaves all or none of them.
-            None if writable && (created || is_empty_database(db, &meta)?) => {
+            None if writable && (marker.created || is_empty_database(db, &meta)?) => {
+                let store = marker.bound.then(vault::new_store_id);
                 let mut batch = db.batch();
+                if let Some(store) = store {
+                    batch.insert(&meta, STORE_ID_KEY, store);
+                }
                 batch.insert(&meta, VAULT_CFS_KEY, wanted.as_slice());
                 batch.insert(
                     &meta,
                     VAULT_CHECK_KEY,
-                    vault::new_check(&vault.key, &wanted)?,
+                    vault::new_check(&vault.key, store.as_ref(), &wanted)?,
                 );
                 batch.commit()?;
                 db.persist(PersistMode::SyncAll)?;
