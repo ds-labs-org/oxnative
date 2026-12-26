@@ -1,0 +1,528 @@
+//! The set of keys of authenticated column families is verifiable (#38).
+
+#![expect(clippy::panic_in_result_fn, reason = "assertions in tests")]
+
+use super::*;
+use crate::{ColumnFamilyDefinition, Db, DbOptions, META_KEYSPACE};
+use fjall::KeyspaceCreateOptions;
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+use xxhash_rust::xxh3::xxh3_128;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+const KEY: [u8; 32] = [0x11; 32];
+
+fn definitions() -> Vec<ColumnFamilyDefinition> {
+    ["index", "other", "plain", "secret"]
+        .into_iter()
+        .map(|name| ColumnFamilyDefinition {
+            name,
+            use_iter: true,
+            min_prefix_size: 0,
+            unordered_writes: false,
+        })
+        .collect()
+}
+
+fn options(authenticated: &[&'static str]) -> VaultOptions {
+    VaultOptions {
+        key: VaultKey::new(KEY),
+        vault_column_families: vec!["secret"],
+        authenticated_column_families: authenticated.to_vec(),
+    }
+}
+
+fn open_with(path: &Path, authenticated: &[&'static str]) -> Result<Db, KvError> {
+    let options = options(authenticated);
+    Db::open_read_write_with_vault(path, definitions(), DbOptions::default(), options)
+}
+
+fn open(path: &Path) -> Result<Db, KvError> {
+    open_with(path, &["index", "other"])
+}
+
+fn insert(db: &Db, cf: &str, keys: &[&[u8]]) -> TestResult {
+    let cf = db.column_family(name(cf))?;
+    let mut t = db.start_transaction()?;
+    for key in keys {
+        t.insert_empty(&cf, key);
+    }
+    t.commit()?;
+    Ok(())
+}
+
+fn name(cf: &str) -> &'static str {
+    ["index", "other", "plain", "secret"]
+        .into_iter()
+        .find(|n| *n == cf)
+        .unwrap_or("default")
+}
+
+fn remove(db: &Db, cf: &str, keys: &[&[u8]]) -> TestResult {
+    let cf = db.column_family(name(cf))?;
+    let mut t = db.start_transaction()?;
+    for key in keys {
+        t.remove(&cf, key);
+    }
+    t.commit()?;
+    Ok(())
+}
+
+fn verify(db: &Db, cf: &str) -> Result<(), KvError> {
+    db.snapshot().verify(&db.column_family(name(cf))?)
+}
+
+/// Both authenticated column families are as their set hash says.
+fn assert_intact(db: &Db) -> TestResult {
+    verify(db, "index")?;
+    verify(db, "other")?;
+    Ok(())
+}
+
+/// Reads and writes a database that is closed, as someone with access to its
+/// files can.
+fn raw<T>(
+    path: &Path,
+    keyspace: &str,
+    f: impl FnOnce(&fjall::Keyspace) -> Result<T, fjall::Error>,
+) -> Result<T, Box<dyn Error>> {
+    let db = fjall::Database::builder(path.join("fjall")).open()?;
+    let keyspace = db.keyspace(keyspace, KeyspaceCreateOptions::default)?;
+    let result = f(&keyspace)?;
+    db.persist(fjall::PersistMode::SyncAll)?;
+    Ok(result)
+}
+
+fn populated(dir: &Path) -> TestResult {
+    let db = open(dir)?;
+    insert(&db, "index", &[b"a", b"b", b"c"])?;
+    insert(&db, "other", &[b"d"])?;
+    Ok(())
+}
+
+fn is_corruption(result: &Result<(), KvError>) -> bool {
+    matches!(result, Err(KvError::Corruption(_)))
+}
+
+// --- Writes keep the set hash up to date ---
+
+#[test]
+fn every_way_of_writing_keeps_the_set_verifiable() -> TestResult {
+    let dir = TempDir::new()?;
+    let db = open(dir.path())?;
+    assert_intact(&db)?;
+    let index = db.column_family("index")?;
+
+    insert(&db, "index", &[b"a", b"b", b"c"])?;
+    assert_intact(&db)?;
+    // Inserting again and removing what is absent change nothing
+    insert(&db, "index", &[b"a"])?;
+    remove(&db, "index", &[b"absent", b"b"])?;
+    assert_intact(&db)?;
+
+    let mut t = db.start_readable_transaction()?;
+    t.insert_empty(&index, b"d");
+    t.remove(&index, b"a");
+    t.insert_empty(&index, b"e");
+    t.remove(&index, b"e");
+    t.commit()?;
+    assert_intact(&db)?;
+
+    let mut t = db.start_transaction()?;
+    t.insert_empty(&index, b"f");
+    t.remove_range(&index, b"a", b"z");
+    t.insert_empty(&index, b"c");
+    t.insert_empty(&index, b"g");
+    t.commit()?;
+    assert_intact(&db)?;
+
+    db.insert(&index, b"h", b"")?;
+    db.insert(&index, b"h", b"")?;
+    assert_intact(&db)?;
+    let snapshot = db.snapshot();
+    insert(&db, "index", &[b"i"])?;
+    snapshot.verify(&index)?;
+    assert_intact(&db)?;
+    drop((snapshot, index, db));
+
+    assert_intact(&open(dir.path())?)?;
+    let read_only =
+        Db::open_read_only_with_vault(dir.path(), definitions(), options(&["other", "index"]))?;
+    assert_intact(&read_only)
+}
+
+#[test]
+fn random_writes_and_range_removals_keep_the_set_verifiable() -> TestResult {
+    let dir = TempDir::new()?;
+    let db = open(dir.path())?;
+    let index = db.column_family("index")?;
+    let mut expected = BTreeSet::new();
+    let mut state = 0x9E37_79B9_u32;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state.to_le_bytes()
+    };
+    for _ in 0..200 {
+        let mut t = db.start_transaction()?;
+        for _ in 0..8 {
+            let [op, a, b, _] = next();
+            let (a, b) = ([a % 32], [b % 32]);
+            match op % 8 {
+                0 => {
+                    t.remove_range(&index, &a, &b);
+                    expected.retain(|k| !(a[0] <= *k && *k < b[0]));
+                }
+                1..=3 => {
+                    t.remove(&index, &a);
+                    expected.remove(&a[0]);
+                }
+                _ => {
+                    t.insert_empty(&index, &a);
+                    expected.insert(a[0]);
+                }
+            }
+        }
+        t.commit()?;
+        verify(&db, "index")?;
+    }
+    assert_eq!(db.snapshot().len(&index)?, expected.len());
+    Ok(())
+}
+
+#[test]
+fn concurrent_commits_do_not_lose_updates() -> TestResult {
+    let dir = TempDir::new()?;
+    let db = open(dir.path())?;
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..4_u8)
+            .map(|thread| {
+                let writer = &db;
+                scope.spawn(move || -> Result<(), KvError> {
+                    let index = writer.column_family("index")?;
+                    for i in 0..100_u8 {
+                        let mut t = writer.start_transaction()?;
+                        // Overlapping keys between threads
+                        t.insert_empty(&index, &[i % 16]);
+                        t.remove(&index, &[(i + thread) % 16]);
+                        t.insert_empty(&index, &[thread, i]);
+                        t.commit()?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(std::thread::ScopedJoinHandle::join)
+            .collect()
+    });
+    for result in results {
+        result.map_err(|_| "a writer panicked")??;
+    }
+    assert_intact(&db)
+}
+
+// --- Changes made to the files are detected ---
+
+#[test]
+fn a_removed_key_is_detected_and_stays_detected() -> TestResult {
+    let dir = TempDir::new()?;
+    populated(dir.path())?;
+    raw(dir.path(), "index", |cf| cf.remove(b"b"))?;
+    let db = open(dir.path())?;
+    assert!(is_corruption(&verify(&db, "index")));
+    verify(&db, "other")?;
+    // Later writes must not absorb the difference
+    insert(&db, "index", &[b"z"])?;
+    assert!(is_corruption(&verify(&db, "index")));
+    Ok(())
+}
+
+#[test]
+fn an_added_or_restored_key_is_detected() -> TestResult {
+    let dir = TempDir::new()?;
+    populated(dir.path())?;
+    raw(dir.path(), "index", |cf| cf.insert(b"added", b""))?;
+    assert!(is_corruption(&verify(&open(dir.path())?, "index")));
+    raw(dir.path(), "index", |cf| cf.remove(b"added"))?;
+
+    remove(&open(dir.path())?, "index", &[b"a"])?;
+    assert_intact(&open(dir.path())?)?;
+    raw(dir.path(), "index", |cf| cf.insert(b"a", b""))?;
+    assert!(is_corruption(&verify(&open(dir.path())?, "index")));
+    Ok(())
+}
+
+#[test]
+fn a_key_moved_between_column_families_is_detected() -> TestResult {
+    let dir = TempDir::new()?;
+    populated(dir.path())?;
+    raw(dir.path(), "index", |cf| cf.remove(b"a"))?;
+    raw(dir.path(), "other", |cf| cf.insert(b"a", b""))?;
+    let db = open(dir.path())?;
+    assert!(is_corruption(&verify(&db, "index")));
+    assert!(is_corruption(&verify(&db, "other")));
+    Ok(())
+}
+
+#[test]
+fn an_older_set_hash_is_detected_and_a_missing_one_is_an_error() -> TestResult {
+    let dir = TempDir::new()?;
+    populated(dir.path())?;
+    let older = raw(dir.path(), META_KEYSPACE, |m| m.get(b"set_hash"))?.ok_or("no record")?;
+    insert(&open(dir.path())?, "index", &[b"later"])?;
+
+    raw(dir.path(), META_KEYSPACE, |m| m.insert(b"set_hash", older))?;
+    assert!(is_corruption(&verify(&open(dir.path())?, "index")));
+
+    raw(dir.path(), META_KEYSPACE, |m| m.remove(b"set_hash"))?;
+    let db = open(dir.path())?;
+    assert!(is_corruption(&verify(&db, "index")));
+    assert!(insert(&db, "index", &[b"more"]).is_err(), "no fresh start");
+    Ok(())
+}
+
+#[test]
+fn the_authenticated_set_cannot_be_dropped_or_changed() -> TestResult {
+    let dir = TempDir::new()?;
+    populated(dir.path())?;
+    for other in [&[][..], &["index"], &["index", "other", "plain"]] {
+        assert!(open_with(dir.path(), other).is_err(), "{other:?}");
+    }
+    // Forgetting that the database has set hashes does not help
+    raw(dir.path(), META_KEYSPACE, |m| {
+        m.remove(b"vault_auth_cfs")?;
+        m.remove(b"set_hash")
+    })?;
+    assert!(open_with(dir.path(), &[]).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_column_family_cannot_be_authenticated_later() -> TestResult {
+    let dir = TempDir::new()?;
+    drop(open_with(dir.path(), &[])?);
+    assert!(open(dir.path()).is_err());
+    drop(open_with(dir.path(), &[])?);
+    Ok(())
+}
+
+#[test]
+fn only_known_and_authenticated_column_families_are_accepted() -> TestResult {
+    let dir = TempDir::new()?;
+    assert!(open_with(dir.path(), &["unknown"]).is_err());
+    assert!(!dir.path().join("OXNATIVE").exists(), "no side effects");
+    let db = open(dir.path())?;
+    assert!(verify(&db, "plain").is_err());
+    Ok(())
+}
+
+#[test]
+fn a_vault_without_a_store_id_cannot_be_authenticated() -> TestResult {
+    let dir = TempDir::new()?;
+    drop(open_with(dir.path(), &[])?);
+    // As an older build would have left it
+    fs::write(
+        dir.path().join("OXNATIVE"),
+        "oxnative 2\nengine fjall 3\nvault 1\n",
+    )?;
+    raw(dir.path(), META_KEYSPACE, |m| m.remove(b"store_id"))?;
+    assert!(open(dir.path()).is_err());
+    Ok(())
+}
+
+// Block types, and the layout of a block header: magic (4), type (1), data
+// checksum (16), two lengths (4 each), header checksum (4)
+const DATA_BLOCK: u8 = 0;
+const FILTER_BLOCK: u8 = 2;
+const HEADER: usize = 33;
+
+/// Rewrites every block of one type in a table file and fixes its checksums,
+/// which are not keyed.
+fn patch_blocks(
+    path: &Path,
+    block_type: u8,
+    edit: impl Fn(&mut [u8]),
+) -> Result<usize, Box<dyn Error>> {
+    let mut patched = 0;
+    let mut file = fs::read(path)?;
+    for start in 0..file.len().saturating_sub(HEADER) {
+        let Some((header, rest)) = file
+            .get_mut(start..)
+            .and_then(|tail| tail.split_at_mut_checked(HEADER))
+        else {
+            continue;
+        };
+        let (checked, checksum) = header.split_at_mut(29);
+        if !checked.starts_with(b"LSM\x03")
+            || checked.get(4) != Some(&block_type)
+            || checksum != header_checksum(checked).as_slice()
+        {
+            continue;
+        }
+        let length = u32::from_le_bytes(checked[21..25].try_into()?);
+        let Some(data) = rest.get_mut(..usize::try_from(length)?) else {
+            continue;
+        };
+        edit(data);
+        checked[5..21].copy_from_slice(&xxh3_128(data).to_le_bytes());
+        checksum.copy_from_slice(&header_checksum(checked));
+        patched += 1;
+    }
+    fs::write(path, file)?;
+    Ok(patched)
+}
+
+/// Clears the bits of a bloom filter, which follow magic (4), type, hash, m (8)
+/// and k (8): lookups then say no key is there, scans still return them.
+fn empty_filter(data: &mut [u8]) {
+    if let Some(bits) = data.get_mut(22..) {
+        bits.fill(0);
+    }
+}
+
+/// Empties the filters of all the tables.
+fn empty_filters(path: &Path) -> Result<usize, Box<dyn Error>> {
+    let mut patched = 0;
+    for table in table_files(path)? {
+        patched += patch_blocks(&table, FILTER_BLOCK, empty_filter)?;
+    }
+    Ok(patched)
+}
+
+fn header_checksum(header: &[u8]) -> [u8; 4] {
+    let mut checksum = [0; 4];
+    checksum.copy_from_slice(&xxh3_128(header).to_le_bytes()[..4]);
+    checksum
+}
+
+#[test]
+fn a_key_hidden_from_lookups_is_detected() -> TestResult {
+    let dir = TempDir::new()?;
+    populated(dir.path())?;
+    raw(
+        dir.path(),
+        "index",
+        fjall::Keyspace::rotate_memtable_and_wait,
+    )?;
+    assert!(empty_filters(&dir.path().join("fjall"))? > 0);
+    let db = open(dir.path())?;
+    let index = db.column_family("index")?;
+    assert!(
+        !db.contains_key(&index, b"a")?,
+        "the tampering has an effect"
+    );
+    assert_eq!(db.snapshot().len(&index)?, 3, "a scan still sees the key");
+    assert!(is_corruption(&verify(&db, "index")));
+    Ok(())
+}
+
+// --- A range or prefix read that disagrees with a full iteration ---
+
+fn table_files(path: &Path) -> Result<BTreeSet<PathBuf>, Box<dyn Error>> {
+    let mut found = BTreeSet::new();
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+        } else if path.parent().is_some_and(|dir| dir.ends_with("tables")) {
+            found.insert(path);
+        }
+    }
+    Ok(found)
+}
+
+fn scanned(mut iter: crate::Iter<'_>) -> Result<Vec<Vec<u8>>, KvError> {
+    let mut keys = Vec::new();
+    while let Some(key) = iter.key() {
+        keys.push(key.to_vec());
+        iter.next();
+    }
+    iter.status()?;
+    Ok(keys)
+}
+
+/// Adds a table of deletion markers stored out of order, with an empty filter:
+/// a full iteration and lookups still return `k2`, a prefix scan does not.
+fn hide_from_prefix_scans(path: &Path) -> TestResult {
+    populated(path)?;
+    insert(&open(path)?, "index", &[b"k1", b"k2", b"k3"])?;
+    raw(path, "index", fjall::Keyspace::rotate_memtable_and_wait)?;
+    let fjall_dir = path.join("fjall");
+    let before = table_files(&fjall_dir)?;
+    // One restart interval of markers for absent keys, then "k2" in the next
+    raw(path, "index", |cf| {
+        cf.remove("d99")?;
+        for i in 0..16 {
+            cf.remove(format!("e{i:02}"))?;
+        }
+        cf.remove("k2")?;
+        cf.rotate_memtable_and_wait()
+    })?;
+    let after = table_files(&fjall_dir)?;
+    let added = after.difference(&before).collect::<Vec<_>>();
+    let [table] = added.as_slice() else {
+        return Err(format!("expected one new table, got {added:?}").into());
+    };
+    // The first key now sorts after all the others
+    let renamed = patch_blocks(table, DATA_BLOCK, |data| {
+        if let Some(at) = data.windows(3).position(|w| w == b"d99")
+            && let Some(byte) = data.get_mut(at)
+        {
+            *byte = b'z';
+        }
+    })?;
+    let emptied = patch_blocks(table, FILTER_BLOCK, empty_filter)?;
+    assert!(renamed > 0 && emptied > 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "fails: verify() does not detect it yet"]
+fn a_key_hidden_from_prefix_scans_is_detected() -> TestResult {
+    let dir = TempDir::new()?;
+    hide_from_prefix_scans(dir.path())?;
+    let db = open(dir.path())?;
+    let index = db.column_family("index")?;
+    let reader = db.snapshot();
+    assert!(reader.contains_key(&index, b"k2")?);
+    assert!(scanned(reader.iter(&index))?.contains(&b"k2".to_vec()));
+    assert_eq!(
+        scanned(reader.scan_prefix(&index, b"k"))?,
+        [b"k1".to_vec(), b"k3".to_vec()],
+        "the tampering has an effect"
+    );
+    assert!(is_corruption(&reader.verify(&index)));
+    Ok(())
+}
+
+// --- Not yet covered by the set hash: refused ---
+
+#[test]
+fn bulk_loads_and_backups_of_authenticated_data_are_refused_for_now() -> TestResult {
+    let dir = TempDir::new()?;
+    let db = open(&dir.path().join("db"))?;
+    let index = db.column_family("index")?;
+    let mut file = db.new_sst_file_for(&index)?;
+    file.insert(b"a", b"")?;
+    let path = file.finish()?;
+    assert!(db.insert_stt_files(&[(index, path)]).is_err());
+    assert!(db.backup(&dir.path().join("backup")).is_err());
+    assert!(!dir.path().join("backup").exists());
+    assert_intact(&db)?;
+
+    let plain = db.column_family("plain")?;
+    let mut file = db.new_sst_file_for(&plain)?;
+    file.insert(b"a", b"")?;
+    let path = file.finish()?;
+    db.insert_stt_files(&[(plain, path)])?;
+    Ok(())
+}

@@ -1,6 +1,8 @@
 //! Encrypted-at-rest column families (feature `vault`).
 
 use crate::{KvError, META_KEYSPACE, STORE_ID_KEY, VAULT_CHECK_KEY};
+
+pub(crate) mod set_hash;
 use chacha20poly1305::aead::rand_core::RngCore;
 use chacha20poly1305::aead::{Aead, KeyInit, OsRng, Payload};
 use chacha20poly1305::{AeadCore, Key, XChaCha20Poly1305, XNonce};
@@ -102,6 +104,9 @@ pub struct VaultOptions {
     pub key: VaultKey,
     /// Names of the column families whose values are encrypted.
     pub vault_column_families: Vec<&'static str>,
+    /// Names of the column families whose set of keys is authenticated:
+    /// [`crate::Reader::verify`] detects added and removed keys.
+    pub authenticated_column_families: Vec<&'static str>,
 }
 
 /// Encrypts and decrypts the values of one vault column family.
@@ -158,7 +163,19 @@ pub(crate) fn encode_column_families(names: &[&str]) -> Result<Vec<u8>, KvError>
     Ok(encoded)
 }
 
-/// Location of the key check, which binds it to the vault column family set.
+/// What the key check is bound to: the vault column families and, if any, the
+/// authenticated ones, both as encoded by [`encode_column_families`].
+pub(crate) fn checked_sets(vault: &[u8], authenticated: &[u8]) -> Vec<u8> {
+    let mut sets = vault.to_vec();
+    if !authenticated.is_empty() {
+        // No name is empty, so a zero length cannot be one of the first list
+        sets.push(0);
+        sets.extend_from_slice(authenticated);
+    }
+    sets
+}
+
+/// Location of the key check, which binds it to the column family sets.
 fn check_location(column_families: &[u8]) -> Vec<u8> {
     let mut location = VAULT_CHECK_KEY.to_vec();
     location.extend_from_slice(column_families);
@@ -300,6 +317,8 @@ mod fork_p0_tests;
 mod open_tests;
 #[cfg(test)]
 mod rw_tests;
+#[cfg(test)]
+mod set_hash_tests;
 #[cfg(test)]
 mod store_id_tests;
 #[cfg(test)]

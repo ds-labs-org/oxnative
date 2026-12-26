@@ -227,6 +227,7 @@ fn many_sealed_files_are_merged() -> TestResult {
         VaultOptions {
             key: VaultKey::new([7; 32]),
             vault_column_families: vec!["a"],
+            authenticated_column_families: vec![],
         },
     )?;
     let a = db.column_family("a")?;

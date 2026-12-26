@@ -36,6 +36,7 @@ fn vault_options(key: [u8; 32]) -> VaultOptions {
     VaultOptions {
         key: VaultKey::new(key),
         vault_column_families: vec!["secret"],
+        authenticated_column_families: vec![],
     }
 }
 
@@ -410,6 +411,7 @@ fn open_vault_with_set(
         VaultOptions {
             key: VaultKey::new(key),
             vault_column_families,
+            authenticated_column_families: vec![],
         },
     )
 }
@@ -430,6 +432,7 @@ fn reopening_with_an_omitted_vault_cf_is_refused() -> TestResult {
         VaultOptions {
             key: VaultKey::new(KEY_A),
             vault_column_families: vec![],
+            authenticated_column_families: vec![],
         },
     );
     assert!(read_only.is_err());

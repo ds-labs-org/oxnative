@@ -35,6 +35,7 @@ fn open_vault(path: &Path) -> Result<Db, KvError> {
         VaultOptions {
             key: VaultKey::new([0x33; 32]),
             vault_column_families: vec![SEALED],
+            authenticated_column_families: vec![],
         },
     )
 }

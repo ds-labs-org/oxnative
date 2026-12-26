@@ -33,6 +33,7 @@ fn vault_options() -> VaultOptions {
     VaultOptions {
         key: VaultKey::new(KEY_A),
         vault_column_families: vec![SECRET, OTHER_SECRET],
+        authenticated_column_families: vec![],
     }
 }
 

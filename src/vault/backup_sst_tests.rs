@@ -38,6 +38,7 @@ fn vault_options(key: [u8; 32]) -> VaultOptions {
     VaultOptions {
         key: VaultKey::new(key),
         vault_column_families: vec![SECRET, OTHER_SECRET],
+        authenticated_column_families: vec![],
     }
 }
 
@@ -869,6 +870,7 @@ fn new_sst_file_still_works_when_no_cf_is_vaulted() -> TestResult {
         VaultOptions {
             key: VaultKey::new(KEY_A),
             vault_column_families: vec![],
+            authenticated_column_families: vec![],
         },
     )?;
     drop(db.new_sst_file()?);

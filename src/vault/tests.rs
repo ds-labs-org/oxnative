@@ -49,6 +49,7 @@ fn vault_key_debug_does_not_leak_key_material() {
     let options = VaultOptions {
         key: k,
         vault_column_families: vec!["a"],
+        authenticated_column_families: vec![],
     };
     let rendered = format!("{options:?}");
     assert!(
@@ -238,6 +239,7 @@ fn vault_options_clone_keeps_key_and_column_families() {
     let options = VaultOptions {
         key: key(KEY_A),
         vault_column_families: vec!["a"],
+        authenticated_column_families: vec![],
     };
     let cloned = options.clone();
     assert_eq!(cloned.vault_column_families, vec!["a"]);
