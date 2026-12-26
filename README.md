@@ -131,6 +131,12 @@ Not protected:
 - A running process: the key and the decrypted values are in its memory, and
   anyone who can read it or call the API has the data. Every `VaultKey` is
   zeroized when dropped, which is best effort.
+- The store id only protects against moving **part** of another vault. It is
+  stored in the database, so someone who copies it with the key check, the
+  column family set and the values of another vault of the same key gets a
+  database that opens with that vault's values. To detect this, keep
+  `Db::store_id` outside the database and compare it after opening, or use one
+  key per database.
 - Integrity is limited to the triple (store id, column family name, record
   key). The associated data does not contain a version, so:
   - a value can be **replayed**: an older sealed value copied back under its
@@ -150,7 +156,8 @@ Not protected:
   value.
 - Only values are encrypted. The associated data is the store id, the column
   family name and the record key, so a sealed value copied under another key,
-  into another column family or into another database fails to open. It does
+  into another column family or into another database fails to open (see the
+  threat model for copies of a whole vault). It does
   not bind a version, see the threat model.
 - Fail closed: a missing key, a wrong key (checked at open with a sealed key
   check stored in `_oxnative_meta`), a damaged value or a vault column family
@@ -164,6 +171,8 @@ Not protected:
   the end of a damaged journal while the key check survives, and the journal is
   already cut when the open is refused: restore from a backup.
 - Plain and vault column families coexist in one database.
+- A vault without data is new whatever its marker says, and is created bound to
+  a store id. The marker is written whole, by linking a synced temporary file.
 - A database is vaulted or plain for its whole life, decided at creation. A
   plain database is never converted, and a vaulted one cannot be opened
   without its key (nor by a build without the feature).
