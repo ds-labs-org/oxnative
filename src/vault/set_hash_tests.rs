@@ -5,6 +5,7 @@
 use super::*;
 use crate::{ColumnFamilyDefinition, Db, DbOptions, META_KEYSPACE};
 use fjall::KeyspaceCreateOptions;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
@@ -340,6 +341,7 @@ fn a_vault_without_a_store_id_cannot_be_authenticated() -> TestResult {
 // Block types, and the layout of a block header: magic (4), type (1), data
 // checksum (16), two lengths (4 each), header checksum (4)
 const DATA_BLOCK: u8 = 0;
+const INDEX_BLOCK: u8 = 1;
 const FILTER_BLOCK: u8 = 2;
 const HEADER: usize = 33;
 
@@ -486,7 +488,6 @@ fn hide_from_prefix_scans(path: &Path) -> TestResult {
 }
 
 #[test]
-#[ignore = "fails: verify() does not detect it yet"]
 fn a_key_hidden_from_prefix_scans_is_detected() -> TestResult {
     let dir = TempDir::new()?;
     hide_from_prefix_scans(dir.path())?;
@@ -501,6 +502,115 @@ fn a_key_hidden_from_prefix_scans_is_detected() -> TestResult {
         "the tampering has an effect"
     );
     assert!(is_corruption(&reader.verify(&index)));
+    Ok(())
+}
+
+/// A key long enough that a table of a few hundred has a two-level index.
+fn long_key(i: u32) -> Vec<u8> {
+    let mut key = format!("{i:04}~").into_bytes();
+    key.resize(200, b'.');
+    key
+}
+
+/// Raises one separator of the top level index of a table into the gap before
+/// the next key, and returns that key: the data and the filters are untouched.
+/// With `both_levels`, the separator below it is raised too, a little less.
+fn hide_behind_the_index(path: &Path, both_levels: bool) -> Result<u32, Box<dyn Error>> {
+    let db = open(path)?;
+    let keys = (0..400).map(long_key).collect::<Vec<_>>();
+    let keys = keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    insert(&db, "index", &keys)?;
+    drop(db);
+    raw(path, "index", fjall::Keyspace::rotate_memtable_and_wait)?;
+    let tables = table_files(&path.join("fjall").join("keyspaces"))?;
+    for table in &tables {
+        for i in 1..399 {
+            // The separator ending a part of the index is in that part and
+            // in the top level, which is written after the parts
+            let separator = long_key(i);
+            let found = Cell::new(0);
+            let original = fs::read(table)?;
+            patch_blocks(table, INDEX_BLOCK, |data| {
+                if let Some(at) = data.windows(separator.len()).position(|w| w == separator) {
+                    found.set(found.get() + 1);
+                    if found.get() == 2
+                        && let Some(raised) = data.get_mut(at..at + 5)
+                    {
+                        raised.copy_from_slice(format!("{:04}!", i + 1).as_bytes());
+                    }
+                }
+            })?;
+            if found.get() == 2 {
+                if both_levels {
+                    found.set(0);
+                    patch_blocks(table, INDEX_BLOCK, |data| {
+                        if let Some(at) = data.windows(separator.len()).position(|w| w == separator)
+                        {
+                            found.set(found.get() + 1);
+                            if found.get() == 1
+                                && let Some(raised) = data.get_mut(at..at + 6)
+                            {
+                                // Above the key it was, below the next one
+                                raised.copy_from_slice(format!("{i:04}~~").as_bytes());
+                            }
+                        }
+                    })?;
+                }
+                return Ok(i + 1);
+            }
+            fs::write(table, original)?;
+        }
+    }
+    Err(format!("no two-level index in {tables:?}").into())
+}
+
+fn assert_raised_separator_detected(both_levels: bool) -> TestResult {
+    let dir = TempDir::new()?;
+    let hidden = hide_behind_the_index(dir.path(), both_levels)?;
+    let db = open(dir.path())?;
+    let index = db.column_family("index")?;
+    let reader = db.snapshot();
+    let key = long_key(hidden);
+    assert!(reader.contains_key(&index, &key)?);
+    assert!(scanned(reader.iter(&index))?.contains(&key));
+    assert!(
+        scanned(reader.scan_prefix(&index, format!("{hidden:04}").as_bytes()))?.is_empty(),
+        "the tampering has an effect"
+    );
+    assert!(is_corruption(&reader.verify(&index)));
+    Ok(())
+}
+
+#[test]
+fn a_raised_index_separator_is_detected() -> TestResult {
+    assert_raised_separator_detected(false)
+}
+
+#[test]
+fn raised_separators_on_both_index_levels_are_detected() -> TestResult {
+    assert_raised_separator_detected(true)
+}
+
+/// The check of the tables must not reject what the database writes itself.
+#[test]
+fn large_overwritten_and_compacted_tables_pass_verification() -> TestResult {
+    let dir = TempDir::new()?;
+    let db = open(dir.path())?;
+    let index = db.column_family("index")?;
+    for round in 0..5_u32 {
+        let mut t = db.start_transaction()?;
+        for i in 0..600 {
+            t.insert_empty(&index, &long_key(i * (round + 1)));
+        }
+        for i in (0..600).step_by(7) {
+            t.remove(&index, &long_key(i * (round + 2)));
+        }
+        t.commit()?;
+        index.keyspace.rotate_memtable_and_wait()?;
+        assert_intact(&db)?;
+    }
+    db.compact(&index)?;
+    assert_intact(&db)?;
     Ok(())
 }
 

@@ -1678,13 +1678,14 @@ impl<'a> Reader<'a> {
     }
 
     /// Fails if keys of an authenticated column family were added or removed
-    /// other than through this crate, or if a key a full iteration returns is
-    /// not found by a lookup. It reads the whole column family. In a
-    /// transaction, it checks the state the transaction started from, not the
-    /// pending writes.
+    /// other than through this crate, if a key a full iteration returns is not
+    /// found by a lookup, or if its tables could make a prefix or range scan
+    /// disagree with a full iteration. It reads the whole column family and
+    /// seeks to every key of its tables. In a transaction, it checks the state
+    /// the transaction started from, not the pending writes; the tables checked
+    /// are the current ones.
     ///
-    /// It does not check that prefix or range scans agree with a full
-    /// iteration. The result is about the database the files hold now: compare
+    /// The result is about the database the files hold now: compare
     /// [`Db::store_id`] with a copy kept elsewhere, or a deleted database that
     /// was created again passes.
     #[cfg(feature = "vault")]
@@ -1708,7 +1709,8 @@ impl<'a> Reader<'a> {
             }
             Ok(key)
         });
-        set_hashes.check(&mut record, *position, keys)
+        set_hashes.check(&mut record, *position, keys)?;
+        vault::table_check::check(&column_family.keyspace)
     }
 
     /// Whether a column family has no keys.

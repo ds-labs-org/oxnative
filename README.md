@@ -200,8 +200,15 @@ sealed, and updated in the same batch as the write. `Reader::verify` reads the
 whole column family and fails if a key was added or removed other than through
 this crate, such as entries fjall drops from a damaged journal. It also looks up
 every key it scans, because a tampered table filter can hide a key from
-lookups while scans still return it. It does not check that prefix or range
-scans agree with a full iteration.
+lookups while scans still return it.
+
+A tampered table can also make a prefix or range scan, and so `remove_range`,
+miss a key that a full iteration returns: its checksums are not keyed. `verify`
+checks, in every table and deletion markers included, that the keys are in
+order, inside the table's key range and found by seeking to them, that a seek
+past an index entry reaches the next key, and that the tables of a run do not
+overlap. It does not check the offsets inside a block that seeks search through.
+These checks roughly double the time `verify` takes.
 
 - Keys only: values are not covered. Vault values have their own tags.
 - The set is chosen when the database is created and cannot change. It needs a
