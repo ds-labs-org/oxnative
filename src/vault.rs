@@ -3,6 +3,7 @@
 use crate::{KvError, META_KEYSPACE, STORE_ID_KEY, VAULT_CHECK_KEY};
 
 pub(crate) mod set_hash;
+pub(crate) mod table_check;
 use chacha20poly1305::aead::rand_core::RngCore;
 use chacha20poly1305::aead::{Aead, KeyInit, OsRng, Payload};
 use chacha20poly1305::{AeadCore, Key, XChaCha20Poly1305, XNonce};
